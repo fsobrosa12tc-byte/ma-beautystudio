@@ -1,0 +1,64 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-primary: #141213;
+  --gold-primary: #D4AF37;
+  --rose-gold: #C08478;
+  --pearl: #FAF7F5;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--bg-primary);
+  color: var(--pearl);
+  font-family: var(--font-jakarta), system-ui, sans-serif;
+}
+
+body {
+  background-color: #141213;
+  color: #FAF7F5;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #141213;
+}
+::-webkit-scrollbar-thumb {
+  background: #272425;
+  border-radius: 4px;
+  border: 1px solid rgba(212, 175, 55, 0.2);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #D4AF37;
+}
+
+/* Utilitários de Gradientes e Efeitos de Luxo */
+.text-gold-gradient {
+  background: linear-gradient(135deg, #FAF7F5 0%, #D4AF37 50%, #C08478 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.text-gold-pure {
+  background: linear-gradient(135deg, #F3E5AB 0%, #D4AF37 50%, #AA820A 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.border-gold-subtle {
+  border-color: rgba(212, 175, 55, 0.25);
+}
+
+.bg-charcoal-card {
+  background: linear-gradient(180deg, rgba(28, 25, 26, 0.85) 0%, rgba(20, 18, 19, 0.95) 100%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
