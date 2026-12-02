@@ -48,7 +48,7 @@ export async function processConciergeMessage(params: {
 
   try {
     const result = await generateText({
-      model: google('gemini-2.5-flash'),
+      model: google('gemini-3.5-flash-lite'),
       system: SYSTEM_PROMPT,
       messages,
       tools: {

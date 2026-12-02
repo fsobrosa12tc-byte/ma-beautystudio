@@ -3,33 +3,33 @@
  * Regra: Linguagem natural e menus numéricos limpos (1, 2, 3), 100% compatível com iOS e Android
  */
 
-const EVOLUTION_API_URL = process.env.EVOLUTION_API_URL?.replace(/\/$/, '') || 'https://api.evolution.local';
-const EVOLUTION_API_KEY = process.env.EVOLUTION_API_KEY || '';
-const EVOLUTION_INSTANCE = process.env.EVOLUTION_INSTANCE_NAME || 'ma-studio-beauty';
+function getEvolutionConfig() {
+  const rawUrl = (process.env.EVOLUTION_API_URL || 'https://api.evolution.local').trim().replace(/\/$/, '');
+  const baseUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+  const apiKey = (process.env.EVOLUTION_API_KEY || '').trim();
+  const instance = (process.env.EVOLUTION_INSTANCE_NAME || 'ma-studio-beauty').trim();
+  return { baseUrl, apiKey, instance };
+}
 
 export async function sendWhatsAppMessage(
   recipientPhone: string,
   text: string
 ): Promise<{ success: boolean; data?: any; error?: string }> {
   try {
+    const { baseUrl, apiKey, instance } = getEvolutionConfig();
     // Normaliza telefone (apenas números)
     const cleanNumber = recipientPhone.replace(/\D/g, '');
 
-    const response = await fetch(`${EVOLUTION_API_URL}/message/sendText/${EVOLUTION_INSTANCE}`, {
+    const response = await fetch(`${baseUrl}/message/sendText/${encodeURIComponent(instance)}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        apikey: EVOLUTION_API_KEY,
+        apikey: apiKey,
       },
       body: JSON.stringify({
         number: cleanNumber,
-        options: {
-          delay: 1200, // delay humanizado de digitação
-          presence: 'composing',
-        },
-        textMessage: {
-          text,
-        },
+        delay: 1200, // delay humanizado de digitação (Evolution API v2)
+        text,
       }),
     });
 
@@ -52,11 +52,12 @@ export async function sendWhatsAppMessage(
  */
 export async function fetchAudioBase64(messageKeyId: string): Promise<Buffer | null> {
   try {
-    const response = await fetch(`${EVOLUTION_API_URL}/chat/getBase64FromMediaMessage/${EVOLUTION_INSTANCE}`, {
+    const { baseUrl, apiKey, instance } = getEvolutionConfig();
+    const response = await fetch(`${baseUrl}/chat/getBase64FromMediaMessage/${encodeURIComponent(instance)}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        apikey: EVOLUTION_API_KEY,
+        apikey: apiKey,
       },
       body: JSON.stringify({
         message: {
