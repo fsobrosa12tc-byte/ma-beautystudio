@@ -104,7 +104,7 @@ export const STUDIO_CONFIG = {
   address: "Manoel Viana, RS - Brasil",
   googleMapsUrl: "https://maps.google.com/?q=Manoel+Viana+RS",
   googleReviewUrl: "https://g.page/r/studiomabeauty/review",
-  whatsappNumber: process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || "5555999999999",
+  whatsappNumber: process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || "555584696444",
   scheduleHours: {
     start: 8, // 08:00
     end: 19,  // 19:00

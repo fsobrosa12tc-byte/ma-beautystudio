@@ -49,9 +49,9 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
 
-    const ownerPhone = process.env.OWNER_PHONE_NUMBER;
+    const ownerPhone = process.env.OWNER_WHATSAPP_NUMBER || process.env.OWNER_PHONE_NUMBER;
     if (!ownerPhone) {
-      return NextResponse.json({ warning: 'OWNER_PHONE_NUMBER não configurado' }, { status: 200 });
+      return NextResponse.json({ warning: 'OWNER_WHATSAPP_NUMBER / OWNER_PHONE_NUMBER não configurado' }, { status: 200 });
     }
 
     const dataFormatada = format(nowStudio, 'dd/MM/yyyy');
@@ -82,12 +82,24 @@ export async function GET(req: NextRequest) {
       mensagem += `Desejamos um dia maravilhoso de muito sucesso e beleza! ✨`;
     }
 
-    await sendWhatsAppMessage(ownerPhone, mensagem);
+    const whatsappResult = await sendWhatsAppMessage(ownerPhone, mensagem);
+    if (!whatsappResult.success) {
+      return NextResponse.json(
+        {
+          success: false,
+          data: dataFormatada,
+          totalAgendamentos: agendamentos?.length || 0,
+          whatsappError: whatsappResult.error,
+        },
+        { status: 502 }
+      );
+    }
 
     return NextResponse.json({
       success: true,
       data: dataFormatada,
       totalAgendamentos: agendamentos?.length || 0,
+      whatsappSentTo: ownerPhone,
     });
   } catch (err: any) {
     console.error('Erro no cron daily-report:', err);
