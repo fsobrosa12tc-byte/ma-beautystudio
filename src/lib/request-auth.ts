@@ -27,18 +27,22 @@ export function verifyCronRequest(req: NextRequest): NextResponse | null {
 }
 
 /**
- * Protege o webhook da Evolution API. Aceita o segredo no header `x-webhook-secret`
- * ou na URL (`?secret=...`) — a URL funciona em qualquer versão da Evolution API.
- * FALHA FECHADA se EVOLUTION_WEBHOOK_SECRET não estiver configurado.
+ * Protege o webhook da Evolution API quando EVOLUTION_WEBHOOK_SECRET está configurado.
+ * Aceita o segredo nos headers `x-webhook-secret` ou `apikey`, ou na URL (`?secret=...`).
+ * Quando EVOLUTION_WEBHOOK_SECRET não está definido, não bloqueia a requisição
+ * (a validação de instância oficial continua ativa na rota do webhook).
  */
 export function verifyEvolutionWebhook(req: NextRequest): NextResponse | null {
-  const secret = process.env.EVOLUTION_WEBHOOK_SECRET;
+  const secret = (process.env.EVOLUTION_WEBHOOK_SECRET || '').trim();
   if (!secret) {
-    console.error('EVOLUTION_WEBHOOK_SECRET não configurado: webhook bloqueado.');
-    return NextResponse.json({ error: 'Webhook não configurado' }, { status: 503 });
+    return null;
   }
-  const provided = req.headers.get('x-webhook-secret') || req.nextUrl.searchParams.get('secret') || '';
-  if (!safeEqual(provided, secret)) {
+  const provided =
+    req.headers.get('x-webhook-secret') ||
+    req.headers.get('apikey') ||
+    req.nextUrl.searchParams.get('secret') ||
+    '';
+  if (!safeEqual(provided.trim(), secret)) {
     return NextResponse.json({ error: 'Não autorizado' }, { status: 401 });
   }
   return null;

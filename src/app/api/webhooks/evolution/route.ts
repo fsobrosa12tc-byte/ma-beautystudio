@@ -43,6 +43,15 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
 
+    // Valida se o payload pertence à instância oficial configurada (quando EVOLUTION_INSTANCE_NAME estiver definido)
+    const configuredInstance = (process.env.EVOLUTION_INSTANCE_NAME || '').trim();
+    if (configuredInstance && body?.instance !== configuredInstance) {
+      return NextResponse.json(
+        { error: 'Instância não autorizada' },
+        { status: 403 }
+      );
+    }
+
     // 1. Filtragem de tipo de evento: só nos interessa mensagens recebidas/atualizadas
     const event = body?.event;
     if (event !== 'messages.upsert' && event !== 'MESSAGES_UPSERT') {
