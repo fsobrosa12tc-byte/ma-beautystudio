@@ -11,14 +11,44 @@ function getEvolutionConfig() {
   return { baseUrl, apiKey, instance };
 }
 
+export async function sendWhatsAppPresence(
+  recipientPhone: string,
+  presence: 'composing' | 'paused' = 'composing',
+  delayMs: number = 4500
+): Promise<void> {
+  try {
+    const { baseUrl, apiKey, instance } = getEvolutionConfig();
+    if (!apiKey) return;
+    const cleanNumber = recipientPhone.replace(/\D/g, '');
+    if (!cleanNumber) return;
+
+    await fetch(`${baseUrl}/chat/sendPresence/${encodeURIComponent(instance)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: apiKey,
+      },
+      body: JSON.stringify({
+        number: cleanNumber,
+        delay: delayMs,
+        presence,
+      }),
+    });
+  } catch (error) {
+    console.warn('Falha ao enviar status de digitação (sendPresence):', error);
+  }
+}
+
 export async function sendWhatsAppMessage(
   recipientPhone: string,
-  text: string
+  text: string,
+  options?: { delayMs?: number }
 ): Promise<{ success: boolean; data?: any; error?: string }> {
   try {
     const { baseUrl, apiKey, instance } = getEvolutionConfig();
     // Normaliza telefone (apenas números)
     const cleanNumber = recipientPhone.replace(/\D/g, '');
+    const delay = options?.delayMs ?? 1200;
 
     const response = await fetch(`${baseUrl}/message/sendText/${encodeURIComponent(instance)}`, {
       method: 'POST',
@@ -28,7 +58,7 @@ export async function sendWhatsAppMessage(
       },
       body: JSON.stringify({
         number: cleanNumber,
-        delay: 1200, // delay humanizado de digitação (Evolution API v2)
+        delay, // delay humanizado de digitação (Evolution API v2)
         text,
       }),
     });

@@ -5,7 +5,7 @@ import { toFile } from 'groq-sdk/uploads';
  * Transcrição de áudio instantânea com whisper-large-v3 na Groq API
  */
 export async function transcribeAudioWithWhisper(audioBuffer: Buffer, filename = 'voice_note.ogg'): Promise<string> {
-  const apiKey = process.env.GROQ_API_KEY;
+  const apiKey = (process.env.GROQ_API_KEY || '').trim();
   if (!apiKey) {
     console.warn('GROQ_API_KEY não configurada. Transcrição de áudio não disponível.');
     return '';
