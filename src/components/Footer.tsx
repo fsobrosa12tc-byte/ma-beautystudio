@@ -1,15 +1,16 @@
 import React from 'react';
 import Link from 'next/link';
-import { Heart, Sparkles, MapPin, Instagram, Lock } from 'lucide-react';
+import { Heart, Sparkles, MapPin, Instagram, Lock, ShieldCheck } from 'lucide-react';
 import { STUDIO_CONFIG } from '@/lib/constants';
 
 export const Footer: React.FC = () => {
   return (
     <footer className="bg-[#0f0e0e] text-[#FAF7F5] border-t border-[#D4AF37]/20 pt-16 pb-12">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-10 pb-12 border-b border-[#272425]">
+        {/* Marca & Posicionamento + Área do Administrador */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-8 items-start pb-12 border-b border-[#272425]">
           {/* Marca & Posicionamento */}
-          <div className="md:col-span-5 flex flex-col justify-between">
+          <div className="flex flex-col justify-between">
             <div>
               <span className="font-serif text-2xl tracking-wider text-pearl block mb-1">
                 MA STUDIO BEAUTY
@@ -39,8 +40,43 @@ export const Footer: React.FC = () => {
             </div>
           </div>
 
+          {/* Área do Administrador */}
+          <div className="rounded-2xl border border-[#272425] bg-[#141213] p-5 sm:p-6">
+            <div className="flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" aria-hidden="true" />
+              <h3 className="text-xs font-semibold tracking-[0.2em] text-[#D4AF37] uppercase">
+                ÁREA DO ADMINISTRADOR
+              </h3>
+            </div>
+            <p className="text-xs text-stone-400 mt-1">
+              Acesso restrito exclusivo para gestão operacional de Maria Aparecida da Silva.
+            </p>
+
+            <ul className="text-xs text-stone-300 space-y-1.5 mt-3">
+              <li>
+                <strong className="text-[#FAF7F5] font-medium">Conexão WhatsApp (QR Code):</strong> Pareamento seguro do aparelho oficial para ativar o Concierge IA 24/7.
+              </li>
+              <li>
+                <strong className="text-[#FAF7F5] font-medium">Agenda em Tempo Real:</strong> Acompanhamento ao vivo dos horários agendados, confirmados e bloqueios do dia.
+              </li>
+              <li>
+                <strong className="text-[#FAF7F5] font-medium">Acesso Único Protegido:</strong> Autenticação exclusiva via e-mail e senha autorizados.
+              </li>
+            </ul>
+
+            <Link
+              href="/admin"
+              className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#D4AF37]/40 bg-[#D4AF37]/10 hover:bg-[#D4AF37]/20 text-[#D4AF37] text-xs font-medium transition-all"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Acessar Painel Administrativo →</span>
+            </Link>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-10 py-10 border-b border-[#272425]">
           {/* Links Rápidos */}
-          <div className="md:col-span-3">
+          <div className="md:col-span-5">
             <h4 className="text-xs uppercase tracking-widest text-gold font-medium mb-4">
               Procedimentos
             </h4>
@@ -55,7 +91,7 @@ export const Footer: React.FC = () => {
           </div>
 
           {/* Atendimento & Horários */}
-          <div className="md:col-span-4">
+          <div className="md:col-span-7">
             <h4 className="text-xs uppercase tracking-widest text-gold font-medium mb-4">
               Horário de Atendimento
             </h4>
@@ -77,17 +113,6 @@ export const Footer: React.FC = () => {
           <p className="flex items-center gap-1">
             Desenvolvido por <strong className="text-gold font-medium">Marks AI</strong> — Engenharia de Software & IA
           </p>
-        </div>
-
-        {/* Acesso Discreto à Área Administrativa */}
-        <div className="mt-4 flex justify-center sm:justify-end">
-          <Link
-            href="/admin"
-            className="text-xs text-stone-500 hover:text-[#D4AF37] transition-colors inline-flex items-center gap-1.5"
-          >
-            <Lock className="w-3 h-3" aria-hidden="true" />
-            <span>Área do Administrador</span>
-          </Link>
         </div>
       </div>
     </footer>
