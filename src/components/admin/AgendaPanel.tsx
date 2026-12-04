@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { CalendarDays, Clock, Loader2, Lock, MessageCircle } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CalendarDays, Clock, Loader2, Lock, MessageCircle, RefreshCw } from 'lucide-react';
+import { createSupabaseBrowserClient } from '@/lib/supabase-browser';
 
 type Range = 'hoje' | 'amanha' | '7dias';
 type Status = 'confirmado' | 'cancelado' | 'concluido';
@@ -53,10 +54,18 @@ export const AgendaPanel: React.FC = () => {
   const [items, setItems] = useState<Agendamento[]>([]);
   const [blocks, setBlocks] = useState<Bloqueio[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const rangeRef = useRef<Range>(range);
+  rangeRef.current = range;
 
-  const load = useCallback(async (r: Range) => {
-    setLoading(true);
+  const load = useCallback(async (r: Range, silent = false) => {
+    if (silent) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await fetch(`/api/admin/agenda?range=${r}`, { cache: 'no-store' });
@@ -68,16 +77,49 @@ export const AgendaPanel: React.FC = () => {
       if (!res.ok) throw new Error(json.error || 'Falha ao carregar a agenda');
       setItems(json.agendamentos || []);
       setBlocks(json.bloqueios || []);
-    } catch (e: any) {
-      setError(e?.message || 'Falha ao carregar a agenda');
+      setLastUpdated(
+        new Date().toLocaleTimeString('pt-BR', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          timeZone: TZ,
+        })
+      );
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Falha ao carregar a agenda');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
-    load(range);
+    load(range, false);
   }, [range, load]);
+
+  // Atualização automática: Supabase Realtime na tabela agendamentos + polling leve a cada 30s
+  useEffect(() => {
+    const supabase = createSupabaseBrowserClient();
+    const channel = supabase
+      .channel('admin-agenda-realtime')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'agendamentos' },
+        () => {
+          void load(rangeRef.current, true);
+        }
+      )
+      .subscribe();
+
+    const timer = setInterval(() => {
+      void load(rangeRef.current, true);
+    }, 30000);
+
+    return () => {
+      clearInterval(timer);
+      void supabase.removeChannel(channel);
+    };
+  }, [load]);
 
   // Agrupa agendamentos e bloqueios por dia, ordenados por horário
   type Entry =
@@ -96,9 +138,27 @@ export const AgendaPanel: React.FC = () => {
 
   return (
     <section aria-labelledby="agenda-title">
-      <h2 id="agenda-title" className="font-serif text-lg text-[#FAF7F5] mb-3 flex items-center gap-2">
-        <CalendarDays className="w-4 h-4 text-[#D4AF37]" /> Agenda de Atendimentos
-      </h2>
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <div>
+          <h2 id="agenda-title" className="font-serif text-lg text-[#FAF7F5] flex items-center gap-2">
+            <CalendarDays className="w-4 h-4 text-[#D4AF37]" /> Agenda em Tempo Real — MA Studio Beauty
+          </h2>
+          {lastUpdated && (
+            <p className="text-[11px] text-[#D5D0CC]/60 mt-0.5">
+              Atualização automática ativa • Última sincronização: {lastUpdated}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => load(range, true)}
+          disabled={loading || refreshing}
+          className="min-h-[44px] px-3.5 inline-flex items-center gap-2 rounded-xl border border-[#D4AF37]/30 bg-[#1c191a] text-xs font-medium text-[#D4AF37] hover:border-[#D4AF37] disabled:opacity-60 transition"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+          <span>Atualizar</span>
+        </button>
+      </div>
 
       <div role="tablist" className="grid grid-cols-3 gap-2 mb-4">
         {TABS.map((t) => (
@@ -143,15 +203,20 @@ export const AgendaPanel: React.FC = () => {
                 e.kind === 'bl' ? (
                   <div
                     key={`b-${e.data.id}`}
-                    className="rounded-2xl border border-[#272425] bg-[#141213] p-4 flex items-center gap-3 text-sm text-[#D5D0CC]"
+                    className="rounded-2xl border border-[#272425] bg-[#141213] p-4 flex items-center justify-between gap-3 text-sm text-[#D5D0CC]"
                   >
-                    <Lock className="w-4 h-4 text-[#D4AF37]/70 shrink-0" />
-                    <div className="min-w-0">
-                      <p className="text-[#D4AF37] font-medium">
-                        {hm(e.data.inicio)} - {hm(e.data.fim)}
-                      </p>
-                      <p className="text-xs truncate">Bloqueio na agenda: {e.data.titulo}</p>
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Lock className="w-4 h-4 text-[#D4AF37]/70 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-[#D4AF37] font-medium font-serif text-base">
+                          {hm(e.data.inicio)} - {hm(e.data.fim)}
+                        </p>
+                        <p className="text-xs truncate text-[#FAF7F5]/90">{e.data.titulo}</p>
+                      </div>
                     </div>
+                    <span className="shrink-0 text-[11px] px-2.5 py-1 rounded-full border border-[#D4AF37]/30 bg-[#1c191a] text-[#D4AF37]">
+                      Bloqueio Manual
+                    </span>
                   </div>
                 ) : (
                   <article
@@ -195,7 +260,7 @@ export const AgendaPanel: React.FC = () => {
                         rel="noopener noreferrer"
                         className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#C08478] text-[#141213] text-xs font-semibold uppercase tracking-wider"
                       >
-                        <MessageCircle className="w-4 h-4" /> Chamar no WhatsApp
+                        <MessageCircle className="w-4 h-4" /> WhatsApp
                       </a>
                     )}
                   </article>

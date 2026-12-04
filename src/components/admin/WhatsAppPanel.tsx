@@ -100,7 +100,7 @@ export const WhatsAppPanel: React.FC = () => {
   return (
     <section aria-labelledby="whatsapp-title">
       <h2 id="whatsapp-title" className="font-serif text-lg text-[#FAF7F5] mb-3 flex items-center gap-2">
-        <Smartphone className="w-4 h-4 text-[#D4AF37]" /> Conexão do WhatsApp
+        <Smartphone className="w-4 h-4 text-[#D4AF37]" /> Conexão WhatsApp • Concierge IA
       </h2>
 
       <div className="rounded-2xl border border-[#D4AF37]/25 bg-[#1c191a]/70 p-5">
@@ -156,7 +156,7 @@ export const WhatsAppPanel: React.FC = () => {
               </div>
             ) : (
               <p className="text-sm text-[#D5D0CC] flex items-center gap-2">
-                <QrCode className="w-4 h-4" /> QR Code indisponível no momento. Toque em &quot;Atualizar QR Code&quot;.
+                <QrCode className="w-4 h-4" /> QR Code indisponível no momento. Toque em &quot;Gerar Novo QR Code&quot;.
               </p>
             )}
 
@@ -178,7 +178,7 @@ export const WhatsAppPanel: React.FC = () => {
               onClick={() => load(false)}
               className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#D4AF37] text-[#141213] text-sm font-semibold"
             >
-              <RefreshCw className="w-4 h-4" /> Atualizar QR Code
+              <RefreshCw className="w-4 h-4" /> Gerar Novo QR Code
             </button>
             <p className="text-[11px] text-center text-[#D5D0CC]/60">
               Última verificação: {formatTime(status.checkedAt)}

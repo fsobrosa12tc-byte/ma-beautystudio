@@ -69,7 +69,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const base64: string | undefined = connect.json?.base64;
+    const base64: string | undefined = connect.json?.base64 || connect.json?.qrcode?.base64;
     const qrCodeBase64 = base64
       ? base64.startsWith('data:')
         ? base64
@@ -81,7 +81,7 @@ export async function GET(req: NextRequest) {
       state,
       checkedAt,
       qrCodeBase64,
-      pairingCode: connect.json?.pairingCode || null,
+      pairingCode: connect.json?.pairingCode || connect.json?.qrcode?.pairingCode || null,
     });
   } catch (err: any) {
     console.error('Erro /api/admin/whatsapp GET:', err);

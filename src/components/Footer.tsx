@@ -1,6 +1,6 @@
 import React from 'react';
 import Link from 'next/link';
-import { Heart, Sparkles, MapPin, Instagram } from 'lucide-react';
+import { Heart, Sparkles, MapPin, Instagram, Lock } from 'lucide-react';
 import { STUDIO_CONFIG } from '@/lib/constants';
 
 export const Footer: React.FC = () => {
@@ -77,6 +77,17 @@ export const Footer: React.FC = () => {
           <p className="flex items-center gap-1">
             Desenvolvido por <strong className="text-gold font-medium">Marks AI</strong> — Engenharia de Software & IA
           </p>
+        </div>
+
+        {/* Acesso Discreto à Área Administrativa */}
+        <div className="mt-4 flex justify-center sm:justify-end">
+          <Link
+            href="/admin"
+            className="text-xs text-stone-500 hover:text-[#D4AF37] transition-colors inline-flex items-center gap-1.5"
+          >
+            <Lock className="w-3 h-3" aria-hidden="true" />
+            <span>Área do Administrador</span>
+          </Link>
         </div>
       </div>
     </footer>
