@@ -7,7 +7,8 @@ import { getAvailableSlots, createAppointmentEvent, cancelAppointmentEvent } fro
 import { STUDIO_CONFIG } from './constants';
 import { getSupabaseServerClient } from './supabase';
 
-const PRIMARY_GEMINI_MODEL = 'gemini-3.8-flash';
+const CANDIDATE_GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-3.8-flash'];
+const AI_TIMEOUT_MS = 15_000;
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 
 const DOROTHY_SYSTEM_PROMPT = `
@@ -86,11 +87,11 @@ function scoreFlashModel(modelId: string): number {
  * Consulta o endpoint oficial v1beta/models para encontrar o modelo Flash ativo mais recente
  * com suporte a generateContent caso gemini-3.8-flash retorne 404.
  */
-async function discoverFallbackFlashModels(apiKey: string): Promise<string[]> {
+async function discoverFallbackFlashModels(apiKey: string, exclude: Set<string>): Promise<string[]> {
   try {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-      { method: 'GET', cache: 'no-store' }
+      { method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(3000) }
     );
     if (!res.ok) return [];
 
@@ -103,7 +104,7 @@ async function discoverFallbackFlashModels(apiKey: string): Promise<string[]> {
           methods.includes('generateContent') &&
           /gemini/i.test(name) &&
           /flash/i.test(name) &&
-          name !== PRIMARY_GEMINI_MODEL &&
+          !exclude.has(name) &&
           !/embedding|tts|image|audio|thinking/i.test(name)
         );
       })
@@ -377,33 +378,57 @@ CONTEXTO DESTA CONVERSA:
   };
 
   const googleProvider = createGoogleGenerativeAI({ apiKey: geminiApiKey });
+  const deadlineAt = Date.now() + AI_TIMEOUT_MS;
+
   const runWithModel = async (modelId: string) => {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 500) {
+      throw new Error('Timeout de 15s atingido na chamada de IA.');
+    }
     const result = await generateText({
       model: googleProvider(modelId),
       system: systemPrompt,
       messages,
       tools,
-      maxSteps: 5,
+      maxSteps: 4,
+      maxRetries: 1,
+      abortSignal: AbortSignal.timeout(remainingMs),
     });
     return result.text;
   };
 
   try {
-    return await runWithModel(PRIMARY_GEMINI_MODEL);
-  } catch (primaryError) {
-    if (isModelNotFoundError(primaryError)) {
-      console.warn(`Modelo ${PRIMARY_GEMINI_MODEL} retornou 404/indisponível. Buscando fallback Flash dinâmico...`);
-      const fallbacks = await discoverFallbackFlashModels(geminiApiKey);
-      for (const fallbackModel of fallbacks) {
+    let lastError: unknown = null;
+    const tried = new Set<string>();
+
+    for (const modelId of CANDIDATE_GEMINI_MODELS) {
+      if (Date.now() >= deadlineAt - 500) break;
+      tried.add(modelId);
+      try {
+        return await runWithModel(modelId);
+      } catch (err) {
+        lastError = err;
+        if (!isModelNotFoundError(err)) throw err;
+        console.warn(`Modelo ${modelId} indisponível (404), tentando próximo candidato...`);
+      }
+    }
+
+    if (Date.now() < deadlineAt - 1000) {
+      const dynamicFallbacks = await discoverFallbackFlashModels(geminiApiKey, tried);
+      for (const fallbackModel of dynamicFallbacks) {
+        if (Date.now() >= deadlineAt - 500) break;
         try {
-          console.info(`Tentando fallback Gemini: ${fallbackModel}`);
+          console.info(`Tentando fallback Gemini dinâmico: ${fallbackModel}`);
           return await runWithModel(fallbackModel);
         } catch (fallbackErr) {
-          console.warn(`Fallback ${fallbackModel} falhou:`, fallbackErr);
+          lastError = fallbackErr;
+          if (!isModelNotFoundError(fallbackErr)) break;
         }
       }
     }
 
+    throw lastError || new Error('Nenhum modelo Gemini Flash disponível respondeu dentro de 15s.');
+  } catch (primaryError) {
     console.error('Erro na agente Dorothy (Concierge):', primaryError);
     return `Olá${knownName ? `, ${knownName.split(' ')[0]}` : ''}! Aqui é a Dorothy, do ${STUDIO_CONFIG.name}. No momento não consegui concluir sua solicitação automaticamente, mas a Maria Aparecida já vai atender você pessoalmente por aqui em instantes.`;
   }

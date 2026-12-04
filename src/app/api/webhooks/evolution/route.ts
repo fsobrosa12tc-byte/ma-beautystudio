@@ -4,25 +4,13 @@ import { sendWhatsAppMessage, sendWhatsAppPresence, fetchAudioBase64 } from '@/l
 import { transcribeAudioWithWhisper } from '@/lib/whisper';
 import { processConciergeMessage } from '@/lib/concierge-agent';
 import { verifyEvolutionWebhook } from '@/lib/request-auth';
-import { claimWebhookMessageOnce, sleep, withDorothySequentialQueue } from '@/lib/dorothy-queue';
+import { claimMessageIdInSession, sleep, withDorothySessionLock } from '@/lib/dorothy-queue';
 
 export const dynamic = 'force-dynamic';
-// Gemini + Google Calendar + áudio + fila sequencial podem passar de 10s; sem isso a Vercel corta a função.
 export const maxDuration = 60;
 
-/** Calcula espera silenciosa de leitura entre 4.500 ms e 7.000 ms. */
-function computeSilentReadingDelayMs(messageLength: number): number {
-  const scaled = 4500 + Math.min(2000, messageLength * 18);
-  const jitter = Math.floor(Math.random() * 501);
-  return Math.min(7000, Math.max(4500, scaled + jitter));
-}
-
-/** Calcula delay proporcional para o envio na Evolution API entre 3.500 ms e 7.000 ms. */
-function computeReplyTypingDelayMs(replyLength: number): number {
-  const scaled = 3500 + Math.min(3000, replyLength * 14);
-  const jitter = Math.floor(Math.random() * 501);
-  return Math.min(7000, Math.max(3500, scaled + jitter));
-}
+const SILENT_READ_DELAY_MS = 2000;
+const EVOLUTION_REPLY_DELAY_MS = 2000;
 
 function isIgnoredRemoteJid(remoteJid: string): boolean {
   if (!remoteJid) return true;
@@ -33,23 +21,20 @@ function isIgnoredRemoteJid(remoteJid: string): boolean {
 }
 
 /**
- * Webhook blindado para Evolution API (Dorothy + Travas Estritas + Fila Global Sequencial)
+ * Webhook blindado para Evolution API (Dorothy + Idempotência + Lock Auto-Expirável 20s)
  */
 export async function POST(req: NextRequest) {
-  // Só a Evolution API (com o segredo configurado) pode acionar o agente.
+  // Valida segredo apenas se EVOLUTION_WEBHOOK_SECRET estiver configurado
   const denied = verifyEvolutionWebhook(req);
   if (denied) return denied;
 
   try {
     const body = await req.json();
 
-    // Valida se o payload pertence à instância oficial configurada (quando EVOLUTION_INSTANCE_NAME estiver definido)
+    // Valida se o payload pertence à instância oficial configurada
     const configuredInstance = (process.env.EVOLUTION_INSTANCE_NAME || '').trim();
     if (configuredInstance && body?.instance !== configuredInstance) {
-      return NextResponse.json(
-        { error: 'Instância não autorizada' },
-        { status: 403 }
-      );
+      return NextResponse.json({ error: 'Instância não autorizada' }, { status: 403 });
     }
 
     // 1. Filtragem de tipo de evento: só nos interessa mensagens recebidas/atualizadas
@@ -109,16 +94,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Deduplicação contra retries do webhook Evolution
-    const isNewMessage = await claimWebhookMessageOnce(supabase, data.key.id, userPhone);
-    if (!isNewMessage) {
-      return NextResponse.json({ ignored: true, reason: 'Mensagem duplicada ignorada' }, { status: 200 });
-    }
+    const messageId: string | undefined = typeof data.key.id === 'string' ? data.key.id : undefined;
 
-    // 2. Verifica se a Dorothy está pausada (Human Handoff) para este contato
+    // 2. Carrega sessão atual para checar Human Handoff e idempotência por message.key.id
     const { data: initialSession } = await supabase
       .from('chat_sessions')
-      .select('ia_pausada_ate')
+      .select('ia_pausada_ate, historico_mensagens, contexto_atual')
       .eq('telefone', userPhone)
       .maybeSingle();
 
@@ -127,6 +108,12 @@ export async function POST(req: NextRequest) {
         { ignored: true, reason: 'Dorothy temporariamente pausada para atendimento manual' },
         { status: 200 }
       );
+    }
+
+    // Idempotência contra retentativas da Evolution API
+    const isNewMessage = await claimMessageIdInSession(supabase, userPhone, messageId, initialSession);
+    if (!isNewMessage) {
+      return NextResponse.json({ duplicated: true }, { status: 200 });
     }
 
     // 3. Extração da mensagem do usuário (Texto ou Áudio via Groq Whisper-large-v3)
@@ -152,31 +139,29 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ignored: true, reason: 'Mensagem sem conteúdo textual/áudio legível' }, { status: 200 });
     }
 
-    // 4. TRAVA 4: Fila Global Sequencial no Supabase (nunca responde 2 clientes em paralelo + cooldown de 10s)
-    const queueResult = await withDorothySequentialQueue(supabase, userPhone, async () => {
-      // Re-verifica Human Handoff e lê histórico mais recente após aguardar a fila
+    // 4. Lock auto-expirável (20s) com espera máxima <= 3.5s na própria tabela chat_sessions
+    const lockResult = await withDorothySessionLock(supabase, userPhone, async () => {
+      // Cadência rápida dentro do limite da Vercel: 2.000 ms de leitura + composing
+      await sleep(SILENT_READ_DELAY_MS);
+      await sendWhatsAppPresence(userPhone, 'composing', EVOLUTION_REPLY_DELAY_MS);
+
       const { data: session } = await supabase
         .from('chat_sessions')
-        .select('ia_pausada_ate, historico_mensagens')
+        .select('ia_pausada_ate, historico_mensagens, contexto_atual')
         .eq('telefone', userPhone)
         .maybeSingle();
 
       if (session?.ia_pausada_ate && new Date(session.ia_pausada_ate) > new Date()) {
-        return { skipped: true as const, reason: 'Dorothy pausada durante fila' };
+        return { skipped: true as const, reason: 'Dorothy pausada durante atendimento' };
       }
 
-      // TRAVA 3 (Parte 1): Espera silenciosa de leitura (4.500 ms a 7.000 ms) antes de "composing"
-      const silentReadMs = computeSilentReadingDelayMs(userText.length);
-      await sleep(silentReadMs);
-
-      // Envia status "composing" (digitando...) antes de gerar e enviar a resposta
-      await sendWhatsAppPresence(userPhone, 'composing', 5000);
-
-      const historyList =
-        (session?.historico_mensagens as Array<{ role: 'user' | 'assistant'; content: string }>) || [];
+      const rawHistory =
+        (session?.historico_mensagens as Array<{ role: 'user' | 'assistant'; content: string; messageId?: string }>) ||
+        [];
+      const historyList = rawHistory.map(({ role, content }) => ({ role, content }));
       const clientPushName = typeof data.pushName === 'string' ? data.pushName.trim() : undefined;
 
-      // 5. Acionamento da Dorothy (Gemini 3.8 Flash + Fallback dinâmico + Tool Calling)
+      // 5. Acionamento da Dorothy (Gemini 2.5/2.0/3.8 Flash + descoberta dinâmica, timeout 15s)
       const replyText = await processConciergeMessage({
         userPhone,
         userName: clientPushName,
@@ -184,10 +169,10 @@ export async function POST(req: NextRequest) {
         conversationHistory: historyList,
       });
 
-      // 6. Atualização do histórico no Supabase
+      // 6. Atualização do histórico preservando contexto_atual (processed_message_ids)
       const updatedHistory = [
-        ...historyList,
-        { role: 'user' as const, content: userText },
+        ...rawHistory,
+        { role: 'user' as const, content: userText, ...(messageId ? { messageId } : {}) },
         { role: 'assistant' as const, content: replyText },
       ].slice(-16);
 
@@ -197,28 +182,27 @@ export async function POST(req: NextRequest) {
           {
             telefone: userPhone,
             historico_mensagens: updatedHistory,
+            ...(session?.contexto_atual ? { contexto_atual: session.contexto_atual } : {}),
           },
           { onConflict: 'telefone' }
         );
 
-      // TRAVA 3 (Parte 2): Delay proporcional (3.500 ms a 7.000 ms) no envio pela Evolution API
-      const replyDelayMs = computeReplyTypingDelayMs(replyText.length);
-      await sendWhatsAppMessage(userPhone, replyText, { delayMs: replyDelayMs });
+      // 7. Envio da resposta com delay de 2.000 ms na Evolution API
+      await sendWhatsAppMessage(userPhone, replyText, { delayMs: EVOLUTION_REPLY_DELAY_MS });
 
       return { skipped: false as const };
     });
 
-    if (!queueResult.executed) {
-      return NextResponse.json({ ignored: true, reason: queueResult.reason }, { status: 200 });
+    if (!lockResult.executed) {
+      return NextResponse.json({ ignored: true, reason: lockResult.reason }, { status: 200 });
     }
-    if (queueResult.result.skipped) {
-      return NextResponse.json({ ignored: true, reason: queueResult.result.reason }, { status: 200 });
+    if (lockResult.result.skipped) {
+      return NextResponse.json({ ignored: true, reason: lockResult.result.reason }, { status: 200 });
     }
 
     return NextResponse.json({ success: true, replied: true }, { status: 200 });
   } catch (error: unknown) {
     console.error('Erro no processamento do webhook Evolution:', error);
-    // Não devolve detalhes internos para quem chamou.
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }

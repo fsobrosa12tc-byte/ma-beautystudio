@@ -33,6 +33,7 @@ export async function sendWhatsAppPresence(
         delay: delayMs,
         presence,
       }),
+      signal: AbortSignal.timeout(3000),
     });
   } catch (error) {
     console.warn('Falha ao enviar status de digitação (sendPresence):', error);
@@ -61,6 +62,7 @@ export async function sendWhatsAppMessage(
         delay, // delay humanizado de digitação (Evolution API v2)
         text,
       }),
+      signal: AbortSignal.timeout(8000),
     });
 
     if (!response.ok) {
@@ -97,6 +99,7 @@ export async function fetchAudioBase64(messageKeyId: string): Promise<Buffer | n
         },
         convertToMp4: false,
       }),
+      signal: AbortSignal.timeout(8000),
     });
 
     if (!response.ok) {

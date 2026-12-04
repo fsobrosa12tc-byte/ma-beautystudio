@@ -1,215 +1,165 @@
 import { randomUUID } from 'crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-const COOLDOWN_SECONDS = 10;
-const COOLDOWN_MS = COOLDOWN_SECONDS * 1000;
-const LEASE_SECONDS = 55;
-const MAX_WAIT_MS = 45000;
-const FALLBACK_LOCK_PHONE = '__dorothy_global_lock__';
+const LOCK_PHONE = '__dorothy_global_lock__';
+const LOCK_TTL_MS = 20_000; // Qualquer trava com mais de 20s expira automaticamente
+const MAX_WAIT_MS = 3_500;  // Nunca esperar em loop por mais de 4 segundos no total
+const MAX_TRACKED_MESSAGE_IDS = 30;
 
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-function isMissingRpcError(error: { code?: string; message?: string } | null): boolean {
-  if (!error) return false;
-  const msg = error.message || '';
-  return (
-    error.code === '42883' ||
-    error.code === 'PGRST202' ||
-    /function .* does not exist|could not find the function/i.test(msg)
-  );
+interface LockContext {
+  locked_by?: string | null;
+  lock_expires_at?: string | null;
+  last_phone?: string | null;
+}
+
+interface SessionContext {
+  processed_message_ids?: string[];
+  [key: string]: unknown;
 }
 
 /**
- * Deduplica retries do webhook da Evolution API usando dorothy_processed_messages (Migration 003).
- * Retorna true se a mensagem é nova e deve ser processada; false se já foi vista.
+ * Trava de idempotência por data.key.id na própria tabela chat_sessions
+ * (sem depender de Migration 003). Retorna false se o messageId já foi recebido.
  */
-export async function claimWebhookMessageOnce(
+export async function claimMessageIdInSession(
   supabase: SupabaseClient,
+  telefone: string,
   messageId: string | undefined,
-  telefone: string
+  existingSession?: { historico_mensagens?: unknown; contexto_atual?: unknown } | null
 ): Promise<boolean> {
   if (!messageId) return true;
 
-  const { error } = await supabase
-    .from('dorothy_processed_messages')
-    .insert({ message_id: messageId, telefone });
-
-  if (!error) return true;
-  if (error.code === '23505') return false; // Já processada anteriormente
-
-  // Se a tabela ainda não existir antes da migration 003, não bloqueia o atendimento.
-  if (error.code === '42P01' || error.code === 'PGRST205') {
-    return true;
+  let sessionRow = existingSession;
+  if (sessionRow === undefined) {
+    const { data } = await supabase
+      .from('chat_sessions')
+      .select('historico_mensagens, contexto_atual')
+      .eq('telefone', telefone)
+      .maybeSingle();
+    sessionRow = data;
   }
 
-  console.warn('Aviso ao verificar deduplicação de mensagem:', error.message);
+  const history = Array.isArray(sessionRow?.historico_mensagens)
+    ? (sessionRow.historico_mensagens as Array<{ messageId?: string }>)
+    : [];
+  if (history.some((m) => m?.messageId === messageId)) {
+    return false;
+  }
+
+  const ctx = (sessionRow?.contexto_atual as SessionContext | null) || {};
+  const seenIds = Array.isArray(ctx.processed_message_ids) ? ctx.processed_message_ids : [];
+  if (seenIds.includes(messageId)) {
+    return false;
+  }
+
+  const updatedIds = [...seenIds, messageId].slice(-MAX_TRACKED_MESSAGE_IDS);
+  await supabase.from('chat_sessions').upsert(
+    {
+      telefone,
+      contexto_atual: { ...ctx, processed_message_ids: updatedIds },
+    },
+    { onConflict: 'telefone' }
+  );
+
   return true;
 }
 
 /**
- * Fallback leve usando chat_sessions caso a Migration 003 ainda não tenha sido aplicada.
- * Garante exclusão mútua e cooldown de 10s mesmo antes de rodar a SQL 003.
+ * Lock global leve e auto-expirável na tabela chat_sessions:
+ * - Travas com mais de 20s (lock_expires_at expirado) são assumidas imediatamente.
+ * - Nunca espera mais de 3.5s (abaixo do teto de 4s) para nunca estourar os 60s da Vercel.
  */
-async function runWithFallbackLock<T>(
+export async function withDorothySessionLock<T>(
   supabase: SupabaseClient,
   telefone: string,
   fn: () => Promise<T>
 ): Promise<{ executed: true; result: T } | { executed: false; reason: string }> {
   const workerId = randomUUID();
-  const startedWait = Date.now();
+  const waitStart = Date.now();
   let acquired = false;
 
-  while (Date.now() - startedWait < MAX_WAIT_MS) {
+  while (Date.now() - waitStart < MAX_WAIT_MS) {
     const now = Date.now();
-    const { data: row } = await supabase
+    const { data: lockRow } = await supabase
       .from('chat_sessions')
-      .select('ia_pausada_ate, contexto_atual, updated_at')
-      .eq('telefone', FALLBACK_LOCK_PHONE)
+      .select('contexto_atual')
+      .eq('telefone', LOCK_PHONE)
       .maybeSingle();
 
-    const ctx = (row?.contexto_atual as { lockedBy?: string; lastFinishedAt?: string } | null) || {};
-    const lockedUntil = row?.ia_pausada_ate ? new Date(row.ia_pausada_ate).getTime() : 0;
-    const lastFinished = ctx.lastFinishedAt ? new Date(ctx.lastFinishedAt).getTime() : 0;
+    const ctx = (lockRow?.contexto_atual as LockContext | null) || {};
+    const expiresAtMs = ctx.lock_expires_at ? new Date(ctx.lock_expires_at).getTime() : 0;
+    const isLocked = Boolean(ctx.locked_by) && Number.isFinite(expiresAtMs) && expiresAtMs > now;
 
-    if (lockedUntil > now) {
-      await sleep(Math.min(1200, Math.max(400, lockedUntil - now)));
+    if (isLocked) {
+      const elapsed = Date.now() - waitStart;
+      const remainingBudget = MAX_WAIT_MS - elapsed;
+      if (remainingBudget <= 250) break;
+      await sleep(Math.min(1500, remainingBudget));
       continue;
     }
 
-    const cooldownLeft = lastFinished ? lastFinished + COOLDOWN_MS - now : 0;
-    if (cooldownLeft > 0) {
-      await sleep(Math.min(cooldownLeft + 50, 2000));
-      continue;
-    }
-
-    const leaseIso = new Date(now + LEASE_SECONDS * 1000).toISOString();
-    const nextCtx = {
-      lockedBy: workerId,
-      lastFinishedAt: ctx.lastFinishedAt || null,
-      lastPhone: telefone,
+    const nextContext: LockContext = {
+      locked_by: workerId,
+      lock_expires_at: new Date(now + LOCK_TTL_MS).toISOString(),
+      last_phone: telefone,
     };
 
-    if (!row) {
-      const { error: insErr } = await supabase.from('chat_sessions').insert({
-        telefone: FALLBACK_LOCK_PHONE,
-        ia_pausada_ate: leaseIso,
-        contexto_atual: nextCtx,
-      });
-      if (!insErr) {
-        acquired = true;
-        break;
-      }
-    } else {
-      const query = supabase
-        .from('chat_sessions')
-        .update({ ia_pausada_ate: leaseIso, contexto_atual: nextCtx })
-        .eq('telefone', FALLBACK_LOCK_PHONE);
-
-      const { data: updated } = await (row.updated_at
-        ? query.eq('updated_at', row.updated_at)
-        : query
-      ).select('telefone');
-
-      if (updated && updated.length > 0) {
-        acquired = true;
-        break;
-      }
-    }
-
-    await sleep(500);
-  }
-
-  if (!acquired) {
-    return { executed: false, reason: 'Timeout aguardando fila sequencial da Dorothy.' };
-  }
-
-  try {
-    const result = await fn();
-    return { executed: true, result };
-  } finally {
-    const finishedIso = new Date().toISOString();
-    await supabase
+    const { data: saved } = await supabase
       .from('chat_sessions')
-      .update({
-        ia_pausada_ate: null,
-        contexto_atual: {
-          lockedBy: null,
-          lastFinishedAt: finishedIso,
-          lastPhone: telefone,
+      .upsert(
+        {
+          telefone: LOCK_PHONE,
+          ia_pausada_ate: null,
+          contexto_atual: nextContext,
         },
-      })
-      .eq('telefone', FALLBACK_LOCK_PHONE);
-  }
-}
+        { onConflict: 'telefone' }
+      )
+      .select('contexto_atual')
+      .maybeSingle();
 
-/**
- * Executa o processamento da Dorothy dentro da Fila Global Sequencial coordenada no Supabase:
- * - Nunca processa duas conversas em paralelo.
- * - Garante cooldown mínimo obrigatório de 10s entre o fim de uma resposta e o início da próxima.
- */
-export async function withDorothySequentialQueue<T>(
-  supabase: SupabaseClient,
-  telefone: string,
-  fn: () => Promise<T>
-): Promise<{ executed: true; result: T } | { executed: false; reason: string }> {
-  const workerId = randomUUID();
-  const { data: ticketId, error: enqueueErr } = await supabase.rpc('enqueue_dorothy_turn', {
-    p_telefone: telefone,
-    p_ttl_seconds: 90,
-  });
-
-  if (isMissingRpcError(enqueueErr) || !ticketId) {
-    if (enqueueErr) {
-      console.warn('Migration 003 (fila RPC) ausente no Supabase; usando trava fallback em chat_sessions.');
-    }
-    return runWithFallbackLock(supabase, telefone, fn);
-  }
-
-  const startedWait = Date.now();
-  let acquired = false;
-
-  while (Date.now() - startedWait < MAX_WAIT_MS) {
-    const { data, error } = await supabase.rpc('try_acquire_dorothy_turn', {
-      p_ticket_id: ticketId,
-      p_worker_id: workerId,
-      p_cooldown_seconds: COOLDOWN_SECONDS,
-      p_lease_seconds: LEASE_SECONDS,
-    });
-
-    if (error) {
-      console.error('Erro ao consultar fila sequencial da Dorothy:', error.message);
-      break;
-    }
-
-    const row = Array.isArray(data) ? data[0] : data;
-    if (row?.acquired) {
+    const savedCtx = (saved?.contexto_atual as LockContext | null) || {};
+    if (savedCtx.locked_by === workerId) {
       acquired = true;
       break;
     }
 
-    const waitMs = Math.min(Math.max(Number(row?.wait_ms) || 800, 300), 2000);
-    await sleep(waitMs);
+    const remainingBudget = MAX_WAIT_MS - (Date.now() - waitStart);
+    if (remainingBudget <= 250) break;
+    await sleep(Math.min(1000, remainingBudget));
   }
 
   if (!acquired) {
-    await supabase
-      .from('dorothy_queue_tickets')
-      .update({ status: 'expired' })
-      .eq('id', ticketId);
-    return { executed: false, reason: 'Timeout aguardando turno na fila sequencial da Dorothy.' };
+    return {
+      executed: false,
+      reason: 'Lock ativo há menos de 20s; encerrando rápido para evitar timeout na Vercel.',
+    };
   }
 
   try {
     const result = await fn();
     return { executed: true, result };
   } finally {
-    const { error: releaseErr } = await supabase.rpc('release_dorothy_turn', {
-      p_ticket_id: ticketId,
-      p_worker_id: workerId,
-      p_telefone: telefone,
-    });
-    if (releaseErr) {
-      console.error('Erro ao liberar turno da fila da Dorothy:', releaseErr.message);
+    const { data: current } = await supabase
+      .from('chat_sessions')
+      .select('contexto_atual')
+      .eq('telefone', LOCK_PHONE)
+      .maybeSingle();
+
+    const currentCtx = (current?.contexto_atual as LockContext | null) || {};
+    if (currentCtx.locked_by === workerId) {
+      await supabase
+        .from('chat_sessions')
+        .update({
+          ia_pausada_ate: null,
+          contexto_atual: {
+            locked_by: null,
+            lock_expires_at: null,
+            last_phone: telefone,
+          },
+        })
+        .eq('telefone', LOCK_PHONE);
     }
   }
 }
