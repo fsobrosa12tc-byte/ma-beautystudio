@@ -167,9 +167,52 @@ export async function createAppointmentEvent(params: {
     const supabase = getSupabaseServerClient();
 
     const startDateTime = new Date(params.dataHoraInicioIso);
-    const endDateTime = addMinutes(startDateTime, params.duracaoMinutos);
+    if (Number.isNaN(startDateTime.getTime())) {
+      throw new Error('Data/hora de início inválida.');
+    }
 
-    // 1. Obter ou cadastrar cliente no Supabase
+    // 1. Localizar o serviço no banco (correspondência exata ou única — nunca "o primeiro que contém o texto")
+    const { data: listaServicos } = await supabase
+      .from('servicos')
+      .select('id, nome, slug, duracao_minutos');
+
+    const normalizar = (t: string) =>
+      t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+    const desejado = normalizar(params.servicoNome);
+    const servicos = listaServicos || [];
+
+    let servico = servicos.find((sv) => normalizar(sv.nome) === desejado || sv.slug === desejado);
+    if (!servico) {
+      const parciais = servicos.filter(
+        (sv) => normalizar(sv.nome).includes(desejado) || desejado.includes(normalizar(sv.nome))
+      );
+      if (parciais.length === 1) servico = parciais[0];
+    }
+    if (!servico) {
+      throw new Error(
+        `Serviço "${params.servicoNome}" não identificado com exatidão. Peça à cliente para escolher um dos 6 serviços do catálogo.`
+      );
+    }
+
+    // A duração vem do BANCO (e não do que a IA enviou), para não bloquear tempo errado na agenda.
+    const duracaoMinutos = servico.duracao_minutos;
+    const endDateTime = addMinutes(startDateTime, duracaoMinutos);
+
+    // 2. Revalidar o horário NO SERVIDOR: expediente, passado, fim de semana no mesmo dia e conflitos.
+    //    Antes essas regras só existiam no prompt da IA e podiam ser ignoradas.
+    const dataLocal = format(toZonedTime(startDateTime, TIMEZONE), 'yyyy-MM-dd');
+    const disponibilidade = await getAvailableSlots(dataLocal, duracaoMinutos);
+    if (!disponibilidade.success) {
+      throw new Error(disponibilidade.message || 'Não foi possível validar a disponibilidade da agenda.');
+    }
+    const horarioLivre = disponibilidade.slots.some(
+      (slot) => new Date(slot.start).getTime() === startDateTime.getTime()
+    );
+    if (!horarioLivre) {
+      throw new Error('Esse horário não está mais disponível. Consulte os horários livres novamente e ofereça outra opção.');
+    }
+
+    // 3. Obter ou cadastrar cliente no Supabase
     let clienteId: string;
     const { data: clienteExistente } = await supabase
       .from('clientes')
@@ -195,20 +238,9 @@ export async function createAppointmentEvent(params: {
       clienteId = novoCliente.id;
     }
 
-    // 2. Localizar serviço correspondente
-    const { data: servico } = await supabase
-      .from('servicos')
-      .select('id, nome, duracao_minutos')
-      .ilike('nome', `%${params.servicoNome}%`)
-      .limit(1)
-      .maybeSingle();
+    const servicoId = servico.id;
 
-    const servicoId = servico?.id;
-    if (!servicoId) {
-      throw new Error(`Serviço "${params.servicoNome}" não localizado.`);
-    }
-
-    // 3. Criar evento no Google Calendar
+    // 4. Criar evento no Google Calendar
     const eventDescription = [
       `Procedimento: ${params.servicoNome}`,
       `Cliente: ${params.clienteNome}`,
@@ -237,7 +269,7 @@ export async function createAppointmentEvent(params: {
 
     const googleEventId = calendarResponse.data.id || null;
 
-    // 4. Salvar agendamento no Supabase
+    // 5. Salvar agendamento no Supabase
     const { data: agendamento, error: errAgendamento } = await supabase
       .from('agendamentos')
       .insert({
@@ -253,6 +285,14 @@ export async function createAppointmentEvent(params: {
       .single();
 
     if (errAgendamento || !agendamento) {
+      // Desfaz o evento criado na agenda para não deixar horário "fantasma" bloqueado.
+      if (googleEventId && calendarId) {
+        try {
+          await calendar.events.delete({ calendarId, eventId: googleEventId });
+        } catch (rollbackErr) {
+          console.error('Falha ao desfazer evento do Google Calendar após erro no banco:', rollbackErr);
+        }
+      }
       throw new Error(`Erro ao salvar agendamento no banco: ${errAgendamento?.message}`);
     }
 

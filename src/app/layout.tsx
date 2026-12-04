@@ -1,7 +1,9 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { Cormorant_Garamond, Plus_Jakarta_Sans } from 'next/font/google';
 import './globals.css';
 import { STUDIO_CONFIG } from '@/lib/constants';
+
+const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || 'https://mastudiobeauty.com.br';
 
 const cormorant = Cormorant_Garamond({
   subsets: ['latin'],
@@ -35,18 +37,18 @@ export const metadata: Metadata = {
   authors: [{ name: 'Maria Aparecida da Silva' }, { name: 'Marks AI' }],
   creator: 'Marks AI',
   publisher: 'MA Studio Beauty',
-  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || 'https://mastudiobeauty.com.br'),
+  metadataBase: new URL(SITE_URL),
   openGraph: {
     type: 'website',
     locale: 'pt_BR',
-    url: 'https://mastudiobeauty.com.br',
+    url: SITE_URL,
     title: 'MA Studio Beauty | Alta Costura em Nail Design em Manoel Viana / RS',
     description:
       'Experiência sensorial e precisão milimétrica em Nail Design por Maria Aparecida da Silva. Conheça nossos procedimentos e agende online.',
     siteName: 'MA Studio Beauty',
     images: [
       {
-        url: '/images/hero-banner.jpg',
+        url: '/images/og-image.jpg',
         width: 1200,
         height: 630,
         alt: 'MA Studio Beauty - Maria Aparecida da Silva',
@@ -57,12 +59,18 @@ export const metadata: Metadata = {
     card: 'summary_large_image',
     title: 'MA Studio Beauty | Nail Design em Manoel Viana / RS',
     description: 'Alta costura em Nail Design, Alongamentos e Cuidado Sensorial por Maria Aparecida da Silva.',
-    images: ['/images/hero-banner.jpg'],
+    images: ['/images/og-image.jpg'],
   },
   robots: {
     index: true,
     follow: true,
   },
+};
+
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  themeColor: '#141213',
 };
 
 export default function RootLayout({
@@ -75,14 +83,14 @@ export default function RootLayout({
     '@context': 'https://schema.org',
     '@type': 'BeautySalon',
     name: 'MA Studio Beauty',
-    image: 'https://mastudiobeauty.com.br/images/hero-banner.jpg',
-    '@id': 'https://mastudiobeauty.com.br/#salon',
-    url: 'https://mastudiobeauty.com.br',
-    telephone: STUDIO_CONFIG.whatsappNumber,
+    image: `${SITE_URL}/images/og-image.jpg`,
+    '@id': `${SITE_URL}/#salon`,
+    url: SITE_URL,
+    telephone: `+${STUDIO_CONFIG.whatsappNumber}`,
     priceRange: '$$',
     address: {
       '@type': 'PostalAddress',
-      streetAddress: 'Centro',
+      streetAddress: 'Rua Marcírio Ventura de Matos, 750 - Centro',
       addressLocality: 'Manoel Viana',
       addressRegion: 'RS',
       postalCode: '97640-000',

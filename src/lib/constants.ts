@@ -101,9 +101,9 @@ export const STUDIO_CONFIG = {
   instagramUrl: "https://instagram.com/studioma.beauty",
   city: "Manoel Viana",
   state: "RS",
-  address: "Manoel Viana, RS - Brasil",
-  googleMapsUrl: "https://maps.google.com/?q=Manoel+Viana+RS",
-  googleReviewUrl: "https://g.page/r/studiomabeauty/review",
+  address: "Rua Marcírio Ventura de Matos, 750 - Centro, Manoel Viana - RS, 97640-000",
+  googleMapsUrl: "https://maps.app.goo.gl/d9cGdFCcJSsdNcxF8",
+  googleReviewUrl: "https://g.page/r/CbJ40kF5vfthEBM/review",
   whatsappNumber: process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || "555584696444",
   scheduleHours: {
     start: 8, // 08:00

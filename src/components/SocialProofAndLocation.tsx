@@ -113,7 +113,7 @@ export const SocialProofAndLocation: React.FC = () => {
                   loading="lazy"
                   allowFullScreen
                   referrerPolicy="no-referrer-when-downgrade"
-                  src="https://maps.google.com/maps?q=Manoel+Viana,+RS,+Brasil&t=&z=14&ie=UTF8&iwloc=&output=embed"
+                  src={`https://maps.google.com/maps?q=${encodeURIComponent(STUDIO_CONFIG.address)}&z=16&ie=UTF8&output=embed`}
                 />
               </div>
             </div>

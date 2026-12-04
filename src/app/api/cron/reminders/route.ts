@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { verifyCronRequest } from '@/lib/request-auth';
 import { getSupabaseServerClient } from '@/lib/supabase';
 import { sendWhatsAppMessage } from '@/lib/evolution';
 import { STUDIO_CONFIG } from '@/lib/constants';
@@ -15,11 +16,8 @@ const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
  */
 export async function GET(req: NextRequest) {
   try {
-    const authHeader = req.headers.get('authorization');
-    const cronSecret = process.env.CRON_SECRET;
-    if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
-      return NextResponse.json({ error: 'Acesso não autorizado' }, { status: 401 });
-    }
+    const denied = verifyCronRequest(req);
+    if (denied) return denied;
 
     const supabase = getSupabaseServerClient();
     const now = new Date();

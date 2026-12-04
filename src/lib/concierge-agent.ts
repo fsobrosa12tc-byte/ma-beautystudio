@@ -105,16 +105,19 @@ export async function processConciergeMessage(params: {
         }),
 
         cancelarAgendamento: tool({
-          description: 'Cancela um agendamento existente pelo número de telefone ou ID do agendamento.',
+          description: 'Cancela o próximo agendamento futuro confirmado da cliente que está conversando (identificada pelo telefone do WhatsApp).',
           parameters: z.object({
             motivo: z.string().optional().describe('Motivo do cancelamento informado pelo cliente'),
           }),
           execute: async ({ motivo }) => {
             const supabase = getSupabaseServerClient();
             // Busca o agendamento futuro ativo desse cliente
+            // IMPORTANTE: filtra pelo telefone de quem está conversando. Antes não havia filtro
+            // e a IA cancelava o próximo horário de QUALQUER cliente do estúdio.
             const { data: agendamento } = await supabase
               .from('agendamentos')
-              .select('id, data_hora_inicio, servicos(nome)')
+              .select('id, data_hora_inicio, servicos(nome), clientes!inner(telefone)')
+              .eq('clientes.telefone', userPhone)
               .eq('status', 'confirmado')
               .gte('data_hora_inicio', new Date().toISOString())
               .order('data_hora_inicio', { ascending: true })

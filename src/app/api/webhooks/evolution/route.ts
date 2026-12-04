@@ -3,11 +3,20 @@ import { getSupabaseServerClient } from '@/lib/supabase';
 import { sendWhatsAppMessage, fetchAudioBase64 } from '@/lib/evolution';
 import { transcribeAudioWithWhisper } from '@/lib/whisper';
 import { processConciergeMessage } from '@/lib/concierge-agent';
+import { verifyEvolutionWebhook } from '@/lib/request-auth';
+
+export const dynamic = 'force-dynamic';
+// Gemini + Google Calendar + áudio podem passar de 10s; sem isso a Vercel corta a função no meio.
+export const maxDuration = 60;
 
 /**
  * Webhook blindado para Evolution API (REQ-04 & REQ-07)
  */
 export async function POST(req: NextRequest) {
+  // Só a Evolution API (com o segredo configurado) pode acionar o agente.
+  const denied = verifyEvolutionWebhook(req);
+  if (denied) return denied;
+
   try {
     const body = await req.json();
 
@@ -130,6 +139,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: true, replied: true }, { status: 200 });
   } catch (error: any) {
     console.error('Erro no processamento do webhook Evolution:', error);
-    return NextResponse.json({ error: error?.message || 'Internal Server Error' }, { status: 500 });
+    // Não devolve detalhes internos (mensagem de erro) para quem chamou.
+    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }

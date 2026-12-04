@@ -39,9 +39,6 @@ export const Navbar: React.FC = () => {
           <a href="#procedimentos" className="hover:text-gold transition-colors">
             Procedimentos
           </a>
-          <a href="#experiencia" className="hover:text-gold transition-colors">
-            O Espaço
-          </a>
           <a href="#sobre" className="hover:text-gold transition-colors">
             A Especialista
           </a>

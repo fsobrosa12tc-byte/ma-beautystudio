@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { verifyCronRequest } from '@/lib/request-auth';
 import { GET as runReminders } from '../reminders/route';
 import { GET as runRetention } from '../retention/route';
 
@@ -8,11 +9,8 @@ import { GET as runRetention } from '../retention/route';
  * A validação de CRON_SECRET é feita aqui e, novamente, em cada rota executada.
  */
 export async function GET(req: NextRequest) {
-  const authHeader = req.headers.get('authorization');
-  const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
-    return NextResponse.json({ error: 'Acesso não autorizado' }, { status: 401 });
-  }
+  const denied = verifyCronRequest(req);
+    if (denied) return denied;
 
   const reminders = await runReminders(req);
   const retention = await runRetention(req);

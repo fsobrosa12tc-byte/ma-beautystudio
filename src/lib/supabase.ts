@@ -9,12 +9,13 @@ export const supabasePublic = createClient(supabaseUrl, supabaseAnonKey);
 
 // Cliente seguro Server-Side com Service Role (Ignora RLS nas Server Actions e Webhooks)
 export const getSupabaseServerClient = () => {
-  const serviceKey = supabaseServiceRoleKey || supabaseAnonKey;
-  if (!serviceKey) {
-    throw new Error('Supabase Service Role Key não configurada no ambiente.');
+  // Sem a Service Role Key as consultas falhariam em silêncio (RLS bloqueia a chave anon).
+  // Melhor falhar alto e claro do que parecer que "não há agendamentos".
+  if (!supabaseServiceRoleKey) {
+    throw new Error('SUPABASE_SERVICE_ROLE_KEY não configurada no ambiente.');
   }
 
-  return createClient(supabaseUrl, serviceKey, {
+  return createClient(supabaseUrl, supabaseServiceRoleKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
