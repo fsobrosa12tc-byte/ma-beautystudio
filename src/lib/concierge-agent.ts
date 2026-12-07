@@ -13,16 +13,19 @@ import { getAvailableSlots, createAppointmentEvent, cancelAppointmentEvent } fro
 import { OFFICIAL_SERVICES, STUDIO_CONFIG } from './constants';
 import { getSupabaseServerClient } from './supabase';
 
-// Primário direto no Google Gemini (sem tentativa 404 em -lite); fallback imediato na Groq Cloud.
+// Primário e secundário no Google Gemini; fallback final na Groq Cloud.
+// IDs conferidos na lista oficial de modelos do Google (ai.google.dev/gemini-api/docs/models).
+// 'gemini-3.8-flash-lite' NÃO existe para texto (só existe a versão -tts), então toda mensagem gastava uma
+// chamada que falhava antes de chegar no modelo certo.
 const PRIMARY_MODEL = 'gemini-3.8-flash';
-const DEFAULT_GEMINI_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash'] as const;
-const GROQ_PRIMARY_MODEL = 'llama-3.3-70b-versatile';
-const DEFAULT_GROQ_FALLBACKS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] as const;
-const GEMINI_TIMEOUT_MS = 25_000;
-const GROQ_TIMEOUT_MS = 15_000;
-const DISCOVERY_TIMEOUT_MS = 2_500;
+const SECONDARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const GROQ_FALLBACK_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] as const;
+const AI_TIMEOUT_MS = 15_000;
 const TEMPERATURE = 0.2;
-const MAX_TOKENS = 350;
+// Modelos Gemini 2.5/3.x "pensam" antes de responder e esse raciocínio conta no limite de saída.
+// Com 350 o texto frequentemente vinha VAZIO (finishReason "length") e a cliente recebia a mensagem
+// genérica de instabilidade. O tamanho da resposta já é controlado pelo prompt (2 a 4 linhas).
+const MAX_TOKENS = 1024;
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 const SERVICES_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -180,115 +183,6 @@ async function findNextConfirmedAppointment(
     clienteNome: cliente?.nome || '',
     servicoNome: servico?.nome || 'Procedimento',
   };
-}
-
-function scoreFlashModel(modelId: string): number {
-  const lower = modelId.toLowerCase();
-  const verMatch = lower.match(/gemini-(\d+)(?:\.(\d+))?/);
-  const major = verMatch ? Number(verMatch[1]) : 0;
-  const minor = verMatch?.[2] ? Number(verMatch[2]) : 0;
-  let score = major * 1000 + minor * 100;
-
-  if (lower.endsWith('-flash') || /gemini-\d+\.\d+-flash(-\d+)?$/.test(lower)) score += 50;
-  if (lower.includes('-lite')) score -= 10;
-  if (lower.includes('preview')) score -= 20;
-  if (lower.includes('exp')) score -= 30;
-  return score;
-}
-
-/**
- * Consulta GET v1beta/models para selecionar automaticamente modelos `flash` ativos na conta.
- */
-async function discoverActiveGeminiFlashModels(apiKey: string, timeoutMs: number): Promise<string[]> {
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-      { method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(Math.min(DISCOVERY_TIMEOUT_MS, timeoutMs)) }
-    );
-    if (!res.ok) return [...DEFAULT_GEMINI_FALLBACKS];
-
-    const json = (await res.json()) as {
-      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
-    };
-
-    const candidates = (json.models || [])
-      .filter((m) => {
-        const name = (m.name || '').replace(/^models\//, '');
-        const methods = m.supportedGenerationMethods || [];
-        return (
-          methods.includes('generateContent') &&
-          /gemini/i.test(name) &&
-          /flash/i.test(name) &&
-          name !== PRIMARY_MODEL &&
-          name !== 'gemini-3.8-flash-lite' &&
-          !/embedding|tts|image|audio|thinking/i.test(name)
-        );
-      })
-      .map((m) => (m.name || '').replace(/^models\//, ''))
-      .sort((a, b) => scoreFlashModel(b) - scoreFlashModel(a));
-
-    return candidates.length > 0 ? candidates.slice(0, 1) : [...DEFAULT_GEMINI_FALLBACKS].slice(0, 1);
-  } catch (err) {
-    console.warn('[DOROTHY] Falha ao listar modelos Gemini em v1beta/models:', err);
-    return [...DEFAULT_GEMINI_FALLBACKS];
-  }
-}
-
-/**
- * Consulta GET https://api.groq.com/openai/v1/models (ignorando guard, whisper e tts)
- * e retorna os LLMs conversacionais ativos ordenados por adequação.
- */
-async function discoverActiveGroqModels(groqApiKey: string, timeoutMs: number): Promise<string[]> {
-  try {
-    const res = await fetch('https://api.groq.com/openai/v1/models', {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${groqApiKey}` },
-      cache: 'no-store',
-      signal: AbortSignal.timeout(Math.min(DISCOVERY_TIMEOUT_MS, timeoutMs)),
-    });
-    if (!res.ok) return [...DEFAULT_GROQ_FALLBACKS];
-
-    const json = (await res.json()) as {
-      data?: Array<{ id?: string; active?: boolean }>;
-    };
-
-    const activeLlms = (json.data || [])
-      .filter((m) => {
-        const id = (m.id || '').trim();
-        return id && m.active !== false && !/guard|whisper|tts/i.test(id);
-      })
-      .map((m) => (m.id || '').trim());
-
-    if (activeLlms.length === 0) return [...DEFAULT_GROQ_FALLBACKS];
-
-    const preferredOrder = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
-    const prioritized = [
-      ...preferredOrder.filter((id) => activeLlms.includes(id)),
-      ...activeLlms.filter((id) => !preferredOrder.includes(id)),
-    ];
-
-    return prioritized.slice(0, 2);
-  } catch (err) {
-    console.warn('[DOROTHY] Falha ao listar modelos ativos na Groq Cloud:', err);
-    return [...DEFAULT_GROQ_FALLBACKS];
-  }
-}
-
-function isModelNotFoundError(error: unknown): boolean {
-  const err = error as { statusCode?: number; status?: number; message?: string; cause?: { message?: string } };
-  const status = err?.statusCode ?? err?.status;
-  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`;
-  return (
-    status === 404 ||
-    /404|model_not_found|is not found|not found for api version|not supported for generateContent|decommissioned/i.test(msg)
-  );
-}
-
-function isThinkingConfigError(error: unknown): boolean {
-  const err = error as { statusCode?: number; status?: number; message?: string; cause?: { message?: string } };
-  const status = err?.statusCode ?? err?.status;
-  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`;
-  return status === 400 && /thinking|thinkingBudget|thinkingConfig/i.test(msg);
 }
 
 /** Envolve a tool: loga erros reais e devolve status estruturado (nunca lança exceção para o modelo). */
@@ -803,49 +697,41 @@ export async function processConciergeMessage(params: {
     }),
   };
 
-  const runWithGemini = async (modelId: string) => {
-    const googleProvider = createGoogleGenerativeAI({ apiKey: geminiApiKey });
-    const invoke = async (disableThinking: boolean) => {
-      const result = await generateText({
-        model: googleProvider(modelId),
-        system: systemPrompt,
-        messages,
-        tools,
-        maxSteps: 4,
-        maxRetries: 0,
-        temperature: TEMPERATURE,
-        maxTokens: MAX_TOKENS,
-        abortSignal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-        ...(disableThinking
-          ? { providerOptions: { google: { thinkingConfig: { thinkingBudget: 0, includeThoughts: false } } } }
-          : {}),
-      });
-      const text = result.text.trim();
-      if (!text) throw new Error(`Resposta vazia do modelo ${modelId}.`);
-      return text;
-    };
+  const deadlineAt = Date.now() + AI_TIMEOUT_MS;
 
-    try {
-      return await invoke(true);
-    } catch (err) {
-      if (isThinkingConfigError(err)) {
-        console.warn(`[DOROTHY] ${modelId} não aceitou thinkingBudget: 0; repetindo sem thinkingConfig.`);
-        return await invoke(false);
-      }
-      throw err;
+  const runWithGemini = async (modelId: string) => {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 1000) throw new Error('Tempo limite de 15 s atingido na chamada de IA.');
+
+    const googleProvider = createGoogleGenerativeAI({ apiKey: geminiApiKey });
+    const result = await generateText({
+      model: googleProvider(modelId),
+      system: systemPrompt,
+      messages,
+      tools,
+      maxSteps: 4,
+      maxRetries: 0,
+      temperature: TEMPERATURE,
+      maxTokens: MAX_TOKENS,
+      abortSignal: AbortSignal.timeout(remainingMs),
+    });
+
+    const text = result.text.trim();
+    if (!text) {
+      throw new Error(`Resposta vazia do modelo ${modelId} (finishReason: ${result.finishReason}).`);
     }
+    return text;
   };
 
   const runWithGroq = async (modelId: string) => {
-    const groq = new Groq({ apiKey: groqApiKey, maxRetries: 0, timeout: GROQ_TIMEOUT_MS });
-    const groqDeadlineAt = Date.now() + GROQ_TIMEOUT_MS;
+    const groq = new Groq({ apiKey: groqApiKey, maxRetries: 0 });
     const groqMessages: ChatCompletionMessageParam[] = [
       { role: 'system', content: systemPrompt },
       ...messages.map((m) => ({ role: m.role, content: m.content })),
     ];
 
     for (let step = 0; step < 4; step++) {
-      const remainingMs = groqDeadlineAt - Date.now();
+      const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 1000) throw new Error('Tempo limite de 15 s atingido no fallback Groq.');
 
       const completion = await groq.chat.completions.create(
@@ -857,7 +743,7 @@ export async function processConciergeMessage(params: {
           temperature: TEMPERATURE,
           max_tokens: MAX_TOKENS,
         },
-        { signal: AbortSignal.timeout(remainingMs), timeout: remainingMs, maxRetries: 0 }
+        { signal: AbortSignal.timeout(remainingMs), maxRetries: 0 }
       );
 
       const choice = completion.choices[0]?.message;
@@ -899,48 +785,28 @@ export async function processConciergeMessage(params: {
     throw new Error(`Limite de passos atingido no fallback Groq ${modelId}.`);
   };
 
-  // 1. Google Gemini direto em gemini-3.8-flash (timeout 25 s, thinkingBudget: 0)
+  // 1. Tentativas no Google Gemini (primário e secundário definidos no topo do arquivo)
   if (geminiApiKey) {
-    try {
-      return await runWithGemini(PRIMARY_MODEL);
-    } catch (primaryErr) {
-      console.error(`[DOROTHY] Erro no modelo Gemini ${PRIMARY_MODEL}:`, primaryErr);
-      if (completedActionSummary) return completedActionSummary;
-
-      if (isModelNotFoundError(primaryErr)) {
-        const discoveredGemini = await discoverActiveGeminiFlashModels(geminiApiKey, DISCOVERY_TIMEOUT_MS);
-        for (const modelId of discoveredGemini) {
-          try {
-            console.info(`[DOROTHY] Tentando modelo Gemini alternativo: ${modelId}`);
-            return await runWithGemini(modelId);
-          } catch (fallbackErr) {
-            console.error(`[DOROTHY] Erro no modelo Gemini alternativo ${modelId}:`, fallbackErr);
-            if (completedActionSummary) return completedActionSummary;
-          }
-        }
+    for (const modelId of [PRIMARY_MODEL, SECONDARY_GEMINI_MODEL]) {
+      if (deadlineAt - Date.now() <= 1200) break;
+      try {
+        return await runWithGemini(modelId);
+      } catch (err) {
+        console.error(`[DOROTHY] Erro no modelo Gemini ${modelId}:`, err);
+        if (completedActionSummary) return completedActionSummary;
       }
     }
   }
 
-  // 2. Fallback imediato na Groq Cloud (llama-3.3-70b-versatile, timeout independente de 15 s)
+  // 2. Fallback final na Groq Cloud (llama-3.3-70b-versatile / llama-3.1-8b-instant)
   if (groqApiKey) {
-    try {
-      return await runWithGroq(GROQ_PRIMARY_MODEL);
-    } catch (groqPrimaryErr) {
-      console.error(`[DOROTHY] Erro no fallback Groq ${GROQ_PRIMARY_MODEL}:`, groqPrimaryErr);
-      if (completedActionSummary) return completedActionSummary;
-
-      if (isModelNotFoundError(groqPrimaryErr)) {
-        const discoveredGroq = await discoverActiveGroqModels(groqApiKey, DISCOVERY_TIMEOUT_MS);
-        for (const groqModel of discoveredGroq.filter((m) => m !== GROQ_PRIMARY_MODEL)) {
-          try {
-            console.info(`[DOROTHY] Tentando fallback Groq descoberto: ${groqModel}`);
-            return await runWithGroq(groqModel);
-          } catch (err) {
-            console.error(`[DOROTHY] Erro no fallback Groq ${groqModel}:`, err);
-            if (completedActionSummary) return completedActionSummary;
-          }
-        }
+    for (const groqModel of GROQ_FALLBACK_MODELS) {
+      if (deadlineAt - Date.now() <= 1200) break;
+      try {
+        return await runWithGroq(groqModel);
+      } catch (err) {
+        console.error(`[DOROTHY] Erro no fallback Groq ${groqModel}:`, err);
+        if (completedActionSummary) return completedActionSummary;
       }
     }
   }
