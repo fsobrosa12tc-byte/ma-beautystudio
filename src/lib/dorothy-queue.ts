@@ -1,12 +1,9 @@
 import { randomUUID } from 'crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-// Lock POR CLIENTE (uma linha "__lock__:<telefone>" em chat_sessions). Cada cliente é atendida em
-// fila: se ela mandar 2 mensagens seguidas, a 2ª espera a 1ª terminar e já enxerga o histórico atualizado.
-const LOCK_PREFIX = '__lock__:';
-const LOCK_TTL_MS = 30_000; // trava esquecida (função que caiu) expira sozinha em 30s
-const MAX_WAIT_MS = 25_000; // espera máxima na fila (+ IA 15s + envio 8s < 60s da Vercel)
-const POLL_MS = 400;
+const LOCK_PHONE = '__dorothy_global_lock__';
+const LOCK_TTL_MS = 20_000; // Qualquer trava com mais de 20s expira automaticamente
+const MAX_WAIT_MS = 3_000;  // Nunca esperar em loop por mais de 3 segundos no total
 const MAX_TRACKED_MESSAGE_IDS = 30;
 
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -70,65 +67,73 @@ export async function claimMessageIdInSession(
 }
 
 /**
- * Lock por cliente, ATÔMICO: quem consegue dar INSERT na linha "__lock__:<telefone>" (chave primária)
- * é o dono da trava; os demais recebem erro 23505 (duplicado) e esperam. A versão anterior fazia
- * "ler e depois gravar", o que deixava duas execuções simultâneas passarem juntas.
- * Travas com mais de 30s são consideradas esquecidas e removidas.
+ * Lock global leve e auto-expirável na tabela chat_sessions:
+ * - Travas com mais de 20s (lock_expires_at expirado) são assumidas imediatamente.
+ * - Nunca espera mais de 3.5s (abaixo do teto de 4s) para nunca estourar os 60s da Vercel.
  */
 export async function withDorothySessionLock<T>(
   supabase: SupabaseClient,
   telefone: string,
   fn: () => Promise<T>
 ): Promise<{ executed: true; result: T } | { executed: false; reason: string }> {
-  const lockKey = `${LOCK_PREFIX}${telefone}`;
   const workerId = randomUUID();
   const waitStart = Date.now();
   let acquired = false;
 
   while (Date.now() - waitStart < MAX_WAIT_MS) {
-    const { error } = await supabase.from('chat_sessions').insert({
-      telefone: lockKey,
-      contexto_atual: {
-        locked_by: workerId,
-        lock_expires_at: new Date(Date.now() + LOCK_TTL_MS).toISOString(),
-      } satisfies LockContext,
-    });
+    const now = Date.now();
+    const { data: lockRow } = await supabase
+      .from('chat_sessions')
+      .select('contexto_atual')
+      .eq('telefone', LOCK_PHONE)
+      .maybeSingle();
 
-    if (!error) {
+    const ctx = (lockRow?.contexto_atual as LockContext | null) || {};
+    const expiresAtMs = ctx.lock_expires_at ? new Date(ctx.lock_expires_at).getTime() : 0;
+    const isLocked = Boolean(ctx.locked_by) && Number.isFinite(expiresAtMs) && expiresAtMs > now;
+
+    if (isLocked) {
+      const elapsed = Date.now() - waitStart;
+      const remainingBudget = MAX_WAIT_MS - elapsed;
+      if (remainingBudget <= 250) break;
+      await sleep(Math.min(500, remainingBudget));
+      continue;
+    }
+
+    const nextContext: LockContext = {
+      locked_by: workerId,
+      lock_expires_at: new Date(now + LOCK_TTL_MS).toISOString(),
+      last_phone: telefone,
+    };
+
+    const { data: saved } = await supabase
+      .from('chat_sessions')
+      .upsert(
+        {
+          telefone: LOCK_PHONE,
+          ia_pausada_ate: null,
+          contexto_atual: nextContext,
+        },
+        { onConflict: 'telefone' }
+      )
+      .select('contexto_atual')
+      .maybeSingle();
+
+    const savedCtx = (saved?.contexto_atual as LockContext | null) || {};
+    if (savedCtx.locked_by === workerId) {
       acquired = true;
       break;
     }
 
-    if (error.code !== '23505') {
-      // Erro inesperado no banco: não bloqueia o atendimento por causa da fila.
-      console.error('[DOROTHY LOCK] erro inesperado ao criar trava:', error);
-      break;
-    }
-
-    // Já existe uma trava: se estiver expirada, remove apenas aquela versão e tenta de novo.
-    const { data: row } = await supabase
-      .from('chat_sessions')
-      .select('contexto_atual')
-      .eq('telefone', lockKey)
-      .maybeSingle();
-    if (!row) continue; // foi liberada entre as duas chamadas
-
-    const ctx = (row.contexto_atual as LockContext | null) || {};
-    const expiresAtMs = ctx.lock_expires_at ? Date.parse(ctx.lock_expires_at) : 0;
-    if (!ctx.locked_by || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
-      let del = supabase.from('chat_sessions').delete().eq('telefone', lockKey);
-      if (ctx.lock_expires_at) del = del.eq('contexto_atual->>lock_expires_at', ctx.lock_expires_at);
-      await del;
-      continue;
-    }
-
-    await sleep(POLL_MS);
+    const remainingBudget = MAX_WAIT_MS - (Date.now() - waitStart);
+    if (remainingBudget <= 250) break;
+    await sleep(Math.min(500, remainingBudget));
   }
 
   if (!acquired) {
     return {
       executed: false,
-      reason: 'Fila ocupada: não foi possível obter a vez desta cliente dentro do tempo limite.',
+      reason: 'Lock ativo há menos de 20s; encerrando rápido para evitar timeout na Vercel.',
     };
   }
 
@@ -136,11 +141,25 @@ export async function withDorothySessionLock<T>(
     const result = await fn();
     return { executed: true, result };
   } finally {
-    // Libera apenas a trava que é nossa.
-    await supabase
+    const { data: current } = await supabase
       .from('chat_sessions')
-      .delete()
-      .eq('telefone', lockKey)
-      .eq('contexto_atual->>locked_by', workerId);
+      .select('contexto_atual')
+      .eq('telefone', LOCK_PHONE)
+      .maybeSingle();
+
+    const currentCtx = (current?.contexto_atual as LockContext | null) || {};
+    if (currentCtx.locked_by === workerId) {
+      await supabase
+        .from('chat_sessions')
+        .update({
+          ia_pausada_ate: null,
+          contexto_atual: {
+            locked_by: null,
+            lock_expires_at: null,
+            last_phone: telefone,
+          },
+        })
+        .eq('telefone', LOCK_PHONE);
+    }
   }
 }

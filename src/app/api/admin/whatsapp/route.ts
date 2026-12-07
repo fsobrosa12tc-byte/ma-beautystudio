@@ -3,34 +3,14 @@ import { requireAdminApi } from '@/lib/admin-auth';
 
 export const dynamic = 'force-dynamic';
 
-const WEBHOOK_BASE_URL = (
-  process.env.EVOLUTION_WEBHOOK_PUBLIC_URL || 'https://ma-beautystudio-theta.vercel.app/api/webhooks/evolution'
-).trim();
-
-/**
- * URL que a Evolution API deve chamar. Se EVOLUTION_WEBHOOK_SECRET estiver definido, o segredo vai na URL
- * (?secret=...). Antes esta rota gravava SEMPRE a URL sem segredo e desfazia a proteção do webhook toda
- * vez que o painel /admin consultava o status (e, com o segredo ativo, o bot ficava sem receber mensagens).
- */
-function buildWebhookUrl(): string {
-  const secret = (process.env.EVOLUTION_WEBHOOK_SECRET || '').trim();
-  if (!secret) return WEBHOOK_BASE_URL;
-  const url = new URL(WEBHOOK_BASE_URL);
-  url.searchParams.set('secret', secret);
-  return url.toString();
-}
-
-function buildWebhookConfig() {
-  return {
-    enabled: true,
-    url: buildWebhookUrl(),
-    webhookByEvents: false,
-    // O webhook não usa o base64 que vem no payload (o áudio é baixado à parte); ligado, cada foto/áudio
-    // inflava a requisição e podia estourar o limite de 4,5 MB da Vercel.
-    webhookBase64: false,
-    events: ['MESSAGES_UPSERT'],
-  };
-}
+const EVOLUTION_WEBHOOK_URL = 'https://ma-beautystudio-theta.vercel.app/api/webhooks/evolution';
+const EVOLUTION_WEBHOOK_CONFIG = {
+  enabled: true,
+  url: EVOLUTION_WEBHOOK_URL,
+  webhookByEvents: false,
+  webhookBase64: true,
+  events: ['MESSAGES_UPSERT'],
+};
 
 function evolutionConfig() {
   const rawUrl = (process.env.EVOLUTION_API_URL || '').trim().replace(/\/$/, '');
@@ -79,9 +59,9 @@ function isWebhookMatching(raw: any): boolean {
   const base64 = cfg.webhookBase64 ?? cfg.webhook_base64;
   return (
     cfg.enabled === true &&
-    cfg.url === buildWebhookUrl() &&
+    cfg.url === EVOLUTION_WEBHOOK_URL &&
     byEvents === false &&
-    !base64 &&
+    base64 === true &&
     events.length === 1 &&
     events[0] === 'MESSAGES_UPSERT'
   );
@@ -98,12 +78,11 @@ async function ensureEvolutionWebhookConfigured(instance: string): Promise<boole
       return true;
     }
 
-    const webhookConfig = buildWebhookConfig();
-    let setRes = await evolutionFetch(`/webhook/set/${instance}`, 'POST', webhookConfig);
+    let setRes = await evolutionFetch(`/webhook/set/${instance}`, 'POST', EVOLUTION_WEBHOOK_CONFIG);
     // Algumas versões da Evolution API v2 encapsulam o payload em `{ webhook: { ... } }`
     if (!setRes.ok && setRes.status === 400) {
       setRes = await evolutionFetch(`/webhook/set/${instance}`, 'POST', {
-        webhook: webhookConfig,
+        webhook: EVOLUTION_WEBHOOK_CONFIG,
       });
     }
 
