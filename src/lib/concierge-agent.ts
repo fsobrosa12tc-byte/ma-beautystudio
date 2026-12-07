@@ -19,16 +19,10 @@ import { OFFICIAL_SERVICES, STUDIO_CONFIG } from './constants';
 import { buildTemporalAnchor, getStudioDateParts, type TemporalAnchor } from './date-anchor';
 import { getSupabaseServerClient } from './supabase';
 
-// Primário direto no Google Gemini; fallback imediato na Groq Cloud.
+// Primário direto no Google Gemini; fallback imediato e dinâmico na Groq Cloud.
 const PRIMARY_MODEL = 'gemini-3.8-flash';
 const DEFAULT_GEMINI_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash'] as const;
-const GROQ_PREFERRED_MODELS = [
-  'llama-3.1-8b-instant',
-  'meta-llama/llama-4-scout-17b-16e-instruct',
-  'llama-3.3-70b-versatile',
-  'qwen/qwen3-32b',
-] as const;
-const GROQ_EXCLUDED_REGEX = /orpheus|tts|whisper|guard|prompt-guard|embed|distil|gpt-oss|compound|allam|arabic/i;
+const GROQ_EXCLUDED_REGEX = /whisper|tts|orpheus|guard|embed|distil/i;
 const GEMINI_TIMEOUT_MS = 25_000;
 const GROQ_TIMEOUT_MS = 15_000;
 const OVERALL_AI_BUDGET_MS = 45_000;
@@ -286,33 +280,45 @@ async function discoverActiveGeminiFlashModels(apiKey: string, timeoutMs: number
 
 async function discoverActiveGroqModels(groqApiKey: string, timeoutMs: number): Promise<string[]> {
   try {
+    const key = groqApiKey.trim();
     const res = await fetch('https://api.groq.com/openai/v1/models', {
       method: 'GET',
-      headers: { Authorization: `Bearer ${groqApiKey}` },
+      headers: { Authorization: `Bearer ${key}` },
       cache: 'no-store',
       signal: AbortSignal.timeout(Math.min(DISCOVERY_TIMEOUT_MS, timeoutMs)),
     });
-    if (!res.ok) return [...GROQ_PREFERRED_MODELS];
+    if (!res.ok) {
+      console.error(`[DOROTHY] Falha ao consultar modelos da Groq (HTTP ${res.status}).`);
+      return [];
+    }
 
     const json = (await res.json()) as {
       data?: Array<{ id?: string; active?: boolean }>;
     };
 
-    const activeSet = new Set(
-      (json.data || [])
-        .filter((m) => {
-          const id = (m.id || '').trim();
-          return id && m.active !== false && !GROQ_EXCLUDED_REGEX.test(id);
-        })
-        .map((m) => (m.id || '').trim())
-    );
+    const rawActiveModels = (json.data || [])
+      .filter((m) => Boolean(m.id?.trim()) && m.active !== false)
+      .map((m) => (m.id || '').trim());
 
-    if (activeSet.size === 0) return [...GROQ_PREFERRED_MODELS];
-    const prioritized = GROQ_PREFERRED_MODELS.filter((id) => activeSet.has(id));
-    return prioritized.length > 0 ? [...prioritized] : [...GROQ_PREFERRED_MODELS];
+    const availableModels = rawActiveModels.filter((id) => !GROQ_EXCLUDED_REGEX.test(id));
+    console.log('[DOROTHY GROQ MODELS]', availableModels);
+
+    // Ordena modelos conversacionais Llama/Qwen primeiro, mantendo TODOS os IDs habilitados retornados pela API
+    const rank = (id: string) => {
+      const lower = id.toLowerCase();
+      if (lower.includes('llama-3.3-70b')) return 0;
+      if (lower.includes('llama-3.1-8b')) return 1;
+      if (lower.includes('llama-4')) return 2;
+      if (lower.includes('llama')) return 3;
+      if (lower.includes('qwen')) return 4;
+      if (lower.includes('gpt-oss') || lower.includes('compound')) return 8;
+      return 5;
+    };
+
+    return [...availableModels].sort((a, b) => rank(a) - rank(b));
   } catch (err) {
-    console.warn('[DOROTHY] Falha ao listar modelos ativos na Groq Cloud:', err);
-    return [...GROQ_PREFERRED_MODELS];
+    console.error('[DOROTHY] Falha ao listar modelos ativos na Groq Cloud:', err);
+    return [];
   }
 }
 
