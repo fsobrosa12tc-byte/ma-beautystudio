@@ -1,16 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/supabase';
-import { sendWhatsAppMessage, sendWhatsAppPresence, fetchAudioBase64 } from '@/lib/evolution';
+import { sendWhatsAppMessage, fetchAudioBase64 } from '@/lib/evolution';
 import { transcribeAudioWithWhisper } from '@/lib/whisper';
 import { processConciergeMessage } from '@/lib/concierge-agent';
 import { verifyEvolutionWebhook } from '@/lib/request-auth';
-import { claimMessageIdInSession, sleep, withDorothySessionLock } from '@/lib/dorothy-queue';
+import { claimMessageIdInSession, withDorothySessionLock } from '@/lib/dorothy-queue';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-const SILENT_READ_DELAY_MS = 2000;
-const EVOLUTION_REPLY_DELAY_MS = 2000;
+// Sem sleep no servidor: a "digitação" é simulada pela própria Evolution API (campo delay do sendText).
+const EVOLUTION_REPLY_DELAY_MS = 1800;
 
 function isIgnoredRemoteJid(remoteJid: string): boolean {
   if (!remoteJid) return true;
@@ -139,12 +139,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ignored: true, reason: 'Mensagem sem conteúdo textual/áudio legível' }, { status: 200 });
     }
 
-    // 4. Lock auto-expirável (20s) com espera máxima <= 3.5s na própria tabela chat_sessions
-    const lockResult = await withDorothySessionLock(supabase, userPhone, async () => {
-      // Cadência rápida dentro do limite da Vercel: 2.000 ms de leitura + composing
-      await sleep(SILENT_READ_DELAY_MS);
-      await sendWhatsAppPresence(userPhone, 'composing', EVOLUTION_REPLY_DELAY_MS);
-
+    // 4. Atendimento: sem esperas artificiais antes da IA (resposta em ~3 a 5 s)
+    const handleTurn = async () => {
       const { data: session } = await supabase
         .from('chat_sessions')
         .select('ia_pausada_ate, historico_mensagens, contexto_atual')
@@ -161,7 +157,7 @@ export async function POST(req: NextRequest) {
       const historyList = rawHistory.map(({ role, content }) => ({ role, content }));
       const clientPushName = typeof data.pushName === 'string' ? data.pushName.trim() : undefined;
 
-      // 5. Acionamento da Dorothy (Gemini 2.5/2.0/3.8 Flash + descoberta dinâmica, timeout 15s)
+      // 5. Acionamento da Dorothy (gemini-2.5-flash direto, fallback gemini-2.0-flash, timeout 15s)
       const replyText = await processConciergeMessage({
         userPhone,
         userName: clientPushName,
@@ -176,28 +172,31 @@ export async function POST(req: NextRequest) {
         { role: 'assistant' as const, content: replyText },
       ].slice(-16);
 
-      await supabase
-        .from('chat_sessions')
-        .upsert(
-          {
-            telefone: userPhone,
-            historico_mensagens: updatedHistory,
-            ...(session?.contexto_atual ? { contexto_atual: session.contexto_atual } : {}),
-          },
-          { onConflict: 'telefone' }
-        );
+      // 7. Envio (delay de 1,8 s simulado pela Evolution API) em paralelo com a gravação do histórico
+      await Promise.all([
+        sendWhatsAppMessage(userPhone, replyText, { delayMs: EVOLUTION_REPLY_DELAY_MS }),
+        supabase
+          .from('chat_sessions')
+          .upsert(
+            {
+              telefone: userPhone,
+              historico_mensagens: updatedHistory,
+              ...(session?.contexto_atual ? { contexto_atual: session.contexto_atual } : {}),
+            },
+            { onConflict: 'telefone' }
+          ),
+      ]);
 
-      // 7. Envio da resposta com delay de 2.000 ms na Evolution API
-      await sendWhatsAppMessage(userPhone, replyText, { delayMs: EVOLUTION_REPLY_DELAY_MS });
+      return { skipped: false as const, reason: '' };
+    };
 
-      return { skipped: false as const };
-    });
+    // Lock auto-expirável (20 s). Se continuar ocupado após a espera curta (<= 3 s), a mensagem
+    // é atendida mesmo assim, para nunca ficar sem resposta (o messageId já foi registrado).
+    const lockResult = await withDorothySessionLock(supabase, userPhone, handleTurn);
+    const turn = lockResult.executed ? lockResult.result : await handleTurn();
 
-    if (!lockResult.executed) {
-      return NextResponse.json({ ignored: true, reason: lockResult.reason }, { status: 200 });
-    }
-    if (lockResult.result.skipped) {
-      return NextResponse.json({ ignored: true, reason: lockResult.result.reason }, { status: 200 });
+    if (turn.skipped) {
+      return NextResponse.json({ ignored: true, reason: turn.reason }, { status: 200 });
     }
 
     return NextResponse.json({ success: true, replied: true }, { status: 200 });

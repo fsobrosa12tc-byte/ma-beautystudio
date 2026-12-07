@@ -3,7 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 const LOCK_PHONE = '__dorothy_global_lock__';
 const LOCK_TTL_MS = 20_000; // Qualquer trava com mais de 20s expira automaticamente
-const MAX_WAIT_MS = 3_500;  // Nunca esperar em loop por mais de 4 segundos no total
+const MAX_WAIT_MS = 3_000;  // Nunca esperar em loop por mais de 3 segundos no total
 const MAX_TRACKED_MESSAGE_IDS = 30;
 
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -96,7 +96,7 @@ export async function withDorothySessionLock<T>(
       const elapsed = Date.now() - waitStart;
       const remainingBudget = MAX_WAIT_MS - elapsed;
       if (remainingBudget <= 250) break;
-      await sleep(Math.min(1500, remainingBudget));
+      await sleep(Math.min(500, remainingBudget));
       continue;
     }
 
@@ -127,7 +127,7 @@ export async function withDorothySessionLock<T>(
 
     const remainingBudget = MAX_WAIT_MS - (Date.now() - waitStart);
     if (remainingBudget <= 250) break;
-    await sleep(Math.min(1000, remainingBudget));
+    await sleep(Math.min(500, remainingBudget));
   }
 
   if (!acquired) {
