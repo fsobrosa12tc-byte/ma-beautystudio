@@ -13,11 +13,12 @@ import { getAvailableSlots, createAppointmentEvent, cancelAppointmentEvent } fro
 import { OFFICIAL_SERVICES, STUDIO_CONFIG } from './constants';
 import { getSupabaseServerClient } from './supabase';
 
-// Primário e secundário no Google Gemini; fallback final na Groq Cloud.
+// Primário no Google Gemini; descoberta automática no Gemini e fallback dinâmico na Groq Cloud.
 const PRIMARY_MODEL = 'gemini-3.8-flash-lite';
-const SECONDARY_GEMINI_MODEL = 'gemini-3.8-flash';
-const GROQ_FALLBACK_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] as const;
-const AI_TIMEOUT_MS = 15_000;
+const DEFAULT_GEMINI_FALLBACKS = ['gemini-3.8-flash'] as const;
+const DEFAULT_GROQ_FALLBACKS = ['llama-3.1-8b-instant', 'llama-3.3-70b-versatile'] as const;
+const AI_TIMEOUT_MS = 18_000;
+const DISCOVERY_TIMEOUT_MS = 2_500;
 const TEMPERATURE = 0.2;
 const MAX_TOKENS = 350;
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
@@ -177,6 +178,97 @@ async function findNextConfirmedAppointment(
     clienteNome: cliente?.nome || '',
     servicoNome: servico?.nome || 'Procedimento',
   };
+}
+
+function scoreFlashModel(modelId: string): number {
+  const lower = modelId.toLowerCase();
+  const verMatch = lower.match(/gemini-(\d+)(?:\.(\d+))?/);
+  const major = verMatch ? Number(verMatch[1]) : 0;
+  const minor = verMatch?.[2] ? Number(verMatch[2]) : 0;
+  let score = major * 1000 + minor * 100;
+
+  if (lower.endsWith('-flash') || /gemini-\d+\.\d+-flash(-\d+)?$/.test(lower)) score += 50;
+  if (lower.includes('-lite')) score -= 10;
+  if (lower.includes('preview')) score -= 20;
+  if (lower.includes('exp')) score -= 30;
+  return score;
+}
+
+/**
+ * Consulta GET v1beta/models para selecionar automaticamente modelos `flash` ativos na conta.
+ */
+async function discoverActiveGeminiFlashModels(apiKey: string, timeoutMs: number): Promise<string[]> {
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      { method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(Math.min(DISCOVERY_TIMEOUT_MS, timeoutMs)) }
+    );
+    if (!res.ok) return [...DEFAULT_GEMINI_FALLBACKS];
+
+    const json = (await res.json()) as {
+      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+    };
+
+    const candidates = (json.models || [])
+      .filter((m) => {
+        const name = (m.name || '').replace(/^models\//, '');
+        const methods = m.supportedGenerationMethods || [];
+        return (
+          methods.includes('generateContent') &&
+          /gemini/i.test(name) &&
+          /flash/i.test(name) &&
+          name !== PRIMARY_MODEL &&
+          !/embedding|tts|image|audio|thinking/i.test(name)
+        );
+      })
+      .map((m) => (m.name || '').replace(/^models\//, ''))
+      .sort((a, b) => scoreFlashModel(b) - scoreFlashModel(a));
+
+    return candidates.length > 0 ? candidates.slice(0, 2) : [...DEFAULT_GEMINI_FALLBACKS];
+  } catch (err) {
+    console.warn('[DOROTHY] Falha ao listar modelos Gemini em v1beta/models:', err);
+    return [...DEFAULT_GEMINI_FALLBACKS];
+  }
+}
+
+/**
+ * Consulta GET https://api.groq.com/openai/v1/models (ignorando guard, whisper e tts)
+ * e retorna os LLMs conversacionais ativos ordenados por adequação.
+ */
+async function discoverActiveGroqModels(groqApiKey: string, timeoutMs: number): Promise<string[]> {
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${groqApiKey}` },
+      cache: 'no-store',
+      signal: AbortSignal.timeout(Math.min(DISCOVERY_TIMEOUT_MS, timeoutMs)),
+    });
+    if (!res.ok) return [...DEFAULT_GROQ_FALLBACKS];
+
+    const json = (await res.json()) as {
+      data?: Array<{ id?: string; active?: boolean }>;
+    };
+
+    const activeLlms = (json.data || [])
+      .filter((m) => {
+        const id = (m.id || '').trim();
+        return id && m.active !== false && !/guard|whisper|tts/i.test(id);
+      })
+      .map((m) => (m.id || '').trim());
+
+    if (activeLlms.length === 0) return [...DEFAULT_GROQ_FALLBACKS];
+
+    const preferredOrder = ['llama-3.1-8b-instant', 'llama-3.3-70b-versatile'];
+    const prioritized = [
+      ...preferredOrder.filter((id) => activeLlms.includes(id)),
+      ...activeLlms.filter((id) => !preferredOrder.includes(id)),
+    ];
+
+    return prioritized.slice(0, 2);
+  } catch (err) {
+    console.warn('[DOROTHY] Falha ao listar modelos ativos na Groq Cloud:', err);
+    return [...DEFAULT_GROQ_FALLBACKS];
+  }
 }
 
 /** Envolve a tool: loga erros reais e devolve status estruturado (nunca lança exceção para o modelo). */
@@ -777,28 +869,45 @@ export async function processConciergeMessage(params: {
     throw new Error(`Limite de passos atingido no fallback Groq ${modelId}.`);
   };
 
-  // 1. Tentativas no Google Gemini (primário: gemini-3.8-flash-lite; secundário: gemini-3.8-flash)
+  // 1. Google Gemini: tenta gemini-3.8-flash-lite; se falhar, descobre modelos flash ativos em v1beta/models
   if (geminiApiKey) {
-    for (const modelId of [PRIMARY_MODEL, SECONDARY_GEMINI_MODEL]) {
-      if (deadlineAt - Date.now() <= 1200) break;
-      try {
-        return await runWithGemini(modelId);
-      } catch (err) {
-        console.error(`[DOROTHY] Erro no modelo Gemini ${modelId}:`, err);
-        if (completedActionSummary) return completedActionSummary;
+    try {
+      return await runWithGemini(PRIMARY_MODEL);
+    } catch (primaryErr) {
+      console.error(`[DOROTHY] Erro no modelo Gemini primário ${PRIMARY_MODEL}:`, primaryErr);
+      if (completedActionSummary) return completedActionSummary;
+
+      const remainingBeforeDiscovery = deadlineAt - Date.now();
+      if (remainingBeforeDiscovery > 2000) {
+        const discoveredGemini = await discoverActiveGeminiFlashModels(geminiApiKey, remainingBeforeDiscovery - 1200);
+        for (const modelId of discoveredGemini) {
+          if (deadlineAt - Date.now() <= 1200) break;
+          try {
+            console.info(`[DOROTHY] Tentando modelo Gemini descoberto: ${modelId}`);
+            return await runWithGemini(modelId);
+          } catch (fallbackErr) {
+            console.error(`[DOROTHY] Erro no modelo Gemini descoberto ${modelId}:`, fallbackErr);
+            if (completedActionSummary) return completedActionSummary;
+          }
+        }
       }
     }
   }
 
-  // 2. Fallback final na Groq Cloud (llama-3.3-70b-versatile / llama-3.1-8b-instant)
+  // 2. Fallback final na Groq Cloud: consulta /openai/v1/models (sem guard/whisper/tts) e usa LLM ativo
   if (groqApiKey) {
-    for (const groqModel of GROQ_FALLBACK_MODELS) {
-      if (deadlineAt - Date.now() <= 1200) break;
-      try {
-        return await runWithGroq(groqModel);
-      } catch (err) {
-        console.error(`[DOROTHY] Erro no fallback Groq ${groqModel}:`, err);
-        if (completedActionSummary) return completedActionSummary;
+    const remainingBeforeGroq = deadlineAt - Date.now();
+    if (remainingBeforeGroq > 1500) {
+      const discoveredGroq = await discoverActiveGroqModels(groqApiKey, remainingBeforeGroq - 1000);
+      for (const groqModel of discoveredGroq) {
+        if (deadlineAt - Date.now() <= 1200) break;
+        try {
+          console.info(`[DOROTHY] Tentando fallback Groq ativo: ${groqModel}`);
+          return await runWithGroq(groqModel);
+        } catch (err) {
+          console.error(`[DOROTHY] Erro no fallback Groq ${groqModel}:`, err);
+          if (completedActionSummary) return completedActionSummary;
+        }
       }
     }
   }
