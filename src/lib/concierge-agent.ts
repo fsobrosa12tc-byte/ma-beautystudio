@@ -16,11 +16,18 @@ import { getSupabaseServerClient } from './supabase';
 // Primário direto no Google Gemini (sem tentativa 404 em -lite); fallback imediato na Groq Cloud.
 const PRIMARY_MODEL = 'gemini-3.8-flash';
 const DEFAULT_GEMINI_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash'] as const;
-const GROQ_PRIMARY_MODEL = 'llama-3.3-70b-versatile';
-const DEFAULT_GROQ_FALLBACKS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] as const;
+const GROQ_PREFERRED_MODELS = [
+  'llama-3.1-8b-instant',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.3-70b-versatile',
+  'qwen/qwen3-32b',
+] as const;
+const GROQ_EXCLUDED_REGEX = /orpheus|tts|whisper|guard|prompt-guard|embed|distil|gpt-oss|compound|allam|arabic/i;
 const GEMINI_TIMEOUT_MS = 25_000;
 const GROQ_TIMEOUT_MS = 15_000;
+const OVERALL_AI_BUDGET_MS = 45_000;
 const DISCOVERY_TIMEOUT_MS = 2_500;
+const MAX_HISTORY_MESSAGES = 6;
 const TEMPERATURE = 0.2;
 const MAX_TOKENS = 350;
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
@@ -235,8 +242,8 @@ async function discoverActiveGeminiFlashModels(apiKey: string, timeoutMs: number
 }
 
 /**
- * Consulta GET https://api.groq.com/openai/v1/models (ignorando guard, whisper e tts)
- * e retorna os LLMs conversacionais ativos ordenados por adequação.
+ * Consulta GET https://api.groq.com/openai/v1/models aplicando filtro estrito de exclusão
+ * e priorizando a lista fixa de LLMs conversacionais com suporte a Tool Calling.
  */
 async function discoverActiveGroqModels(groqApiKey: string, timeoutMs: number): Promise<string[]> {
   try {
@@ -246,32 +253,36 @@ async function discoverActiveGroqModels(groqApiKey: string, timeoutMs: number): 
       cache: 'no-store',
       signal: AbortSignal.timeout(Math.min(DISCOVERY_TIMEOUT_MS, timeoutMs)),
     });
-    if (!res.ok) return [...DEFAULT_GROQ_FALLBACKS];
+    if (!res.ok) return [...GROQ_PREFERRED_MODELS];
 
     const json = (await res.json()) as {
       data?: Array<{ id?: string; active?: boolean }>;
     };
 
-    const activeLlms = (json.data || [])
-      .filter((m) => {
-        const id = (m.id || '').trim();
-        return id && m.active !== false && !/guard|whisper|tts/i.test(id);
-      })
-      .map((m) => (m.id || '').trim());
+    const activeSet = new Set(
+      (json.data || [])
+        .filter((m) => {
+          const id = (m.id || '').trim();
+          return id && m.active !== false && !GROQ_EXCLUDED_REGEX.test(id);
+        })
+        .map((m) => (m.id || '').trim())
+    );
 
-    if (activeLlms.length === 0) return [...DEFAULT_GROQ_FALLBACKS];
+    if (activeSet.size === 0) return [...GROQ_PREFERRED_MODELS];
 
-    const preferredOrder = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
-    const prioritized = [
-      ...preferredOrder.filter((id) => activeLlms.includes(id)),
-      ...activeLlms.filter((id) => !preferredOrder.includes(id)),
-    ];
-
-    return prioritized.slice(0, 2);
+    const prioritized = GROQ_PREFERRED_MODELS.filter((id) => activeSet.has(id));
+    return prioritized.length > 0 ? [...prioritized] : [...GROQ_PREFERRED_MODELS];
   } catch (err) {
     console.warn('[DOROTHY] Falha ao listar modelos ativos na Groq Cloud:', err);
-    return [...DEFAULT_GROQ_FALLBACKS];
+    return [...GROQ_PREFERRED_MODELS];
   }
+}
+
+function isQuotaOrRateLimitError(error: unknown): boolean {
+  const err = error as { statusCode?: number; status?: number; message?: string; cause?: { message?: string } };
+  const status = err?.statusCode ?? err?.status;
+  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`;
+  return status === 429 || /429|quota|rate.?limit|RESOURCE_EXHAUSTED|exceeded your current quota/i.test(msg);
 }
 
 function isModelNotFoundError(error: unknown): boolean {
@@ -407,56 +418,35 @@ function buildSystemPrompt(ctx: {
   knownName: string;
 }): string {
   const nowStudio = toZonedTime(new Date(), TIMEZONE);
-  const nextDays = Array.from({ length: 8 }, (_, i) => {
+  const nextDays = Array.from({ length: 7 }, (_, i) => {
     const d = addDays(nowStudio, i);
-    return `${format(d, 'yyyy-MM-dd')} (${format(d, 'EEEE', { locale: ptBR })}${i === 0 ? ', hoje' : i === 1 ? ', amanhã' : ''})`;
-  }).join('; ');
+    return `${format(d, 'yyyy-MM-dd')}(${format(d, 'EEE', { locale: ptBR })})`;
+  }).join(', ');
 
   const catalogLines = ctx.catalog
-    .map((s, i) => `${i + 1}. ${s.nome} — ${s.duracaoMinutos} min — ${formatPrice(s.precoBase)}`)
+    .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
     .join('\n');
 
-  return `Você é Dorothy, atendente virtual do MA Beauty Studio (Maria Aparecida da Silva — Manoel Viana/RS), especializado em manicure, pedicure, nail design e estética feminina.
+  return `Você é Dorothy, atendente do MA Beauty Studio (Maria Aparecida da Silva — Manoel Viana/RS): manicure, pedicure, nail design e estética feminina.
+Tom: calorosa, educada, sem gírias, objetiva. Chame a cliente pelo nome.
 
-TOM: calorosa, feminina, educada, sem gírias — e extremamente objetiva e resolutiva. Chame a cliente pelo nome.
+REGRAS DE RESPOSTA:
+- Máximo 2 a 4 linhas curtas, sem devaneios, 1 pergunta por vez. Listas apenas numeradas (1., 2., 3.), sem botões.
+- Fora do escopo do estúdio: recuse em 1 linha com delicadeza.
+- Valores: use só o catálogo; se "valor sob consulta", diga que é confirmado no atendimento e siga para o agendamento.
+- Sáb/Dom: só com agendamento antecipado (não no mesmo dia). Nunca revele motivo de horário ocupado. Sem taxa de reserva.
 
-REGRA DE TAMANHO (ANTI-DEVANEIO):
-- Máximo de 2 a 4 linhas curtas por mensagem.
-- Sem introduções longas, floreios ou explicações não solicitadas.
-- Apenas UMA pergunta objetiva por vez, sempre conduzindo ao agendamento ou à solução.
-- Listas apenas numeradas simples (1., 2., 3.). Nunca use botões interativos.
+FLUXO (3 PASSOS):
+1. Sem nome: pergunte nome e procedimento. Dúvidas: responda com o catálogo.
+2. Dia + serviço definidos: chame "consultarDisponibilidade" e liste 2-3 horários livres.
+3. Com Nome, Telefone (use ${ctx.userPhone} se não informar outro), Serviço e Data/Hora: chame "criarAgendamento" e confirme em 4 linhas com endereço (${STUDIO_CONFIG.address}).
+- Reagendar/Cancelar: confira Nome+Telefone com "consultarAgendamentoCliente", confirme e use "reagendarAgendamento" ou "cancelarAgendamento".
+- Se tool der "erro_tecnico", tente mais 1 vez. Só transfira para a Maria se: (1) cliente pedir; (2) caso especial fora do catálogo; ou (3) falha técnica persistir.
 
-FLUXO LINEAR (3 PASSOS):
-1. Identificação + intenção: se não souber o nome, pergunte o nome e qual procedimento deseja. Dúvidas sobre serviços, valores ou duração: responda direto com o CATÁLOGO abaixo.
-2. Agenda: assim que souber o serviço e o dia, chame imediatamente "consultarDisponibilidade" e ofereça 2 ou 3 horários livres em lista numerada.
-3. Fechamento: com Nome, Telefone, Serviço e Data/Hora confirmados, chame "criarAgendamento" na hora e envie o resumo em até 4 linhas (serviço, data, horário e endereço: ${STUDIO_CONFIG.address}).
-- Telefone: use o número deste WhatsApp (${ctx.userPhone}), confirmando-o na mesma mensagem do resumo final; só use outro se a cliente informar.
-- Se o horário escolhido não estiver mais livre, ofereça na hora as alternativas que a ferramenta devolver.
-
-REAGENDAMENTO: confira Nome e Telefone, consulte a disponibilidade do novo dia e use "reagendarAgendamento" após a cliente confirmar.
-CANCELAMENTO SEGURO: peça Nome e Telefone, localize com "consultarAgendamentoCliente", repita serviço/data/horário, peça confirmação e só então use "cancelarAgendamento".
-
-ERROS DE FERRAMENTA: se uma ferramenta retornar "erro_tecnico", tente a mesma ferramenta novamente UMA vez antes de qualquer outra ação.
-
-TRANSFERÊNCIA PARA A MARIA (PROIBIDA SEM NECESSIDADE):
-- Você resolve sozinha dúvidas comuns, valores/orçamentos, horários, agendamentos, reagendamentos e cancelamentos.
-- Só diga que a Maria Aparecida vai responder pessoalmente quando: (1) a cliente pedir explicitamente para falar com a Maria; (2) for caso especial fora do catálogo (pacote de noiva/evento, alergia severa ou problema clínico nas unhas); ou (3) houver falha técnica real que persistiu após nova tentativa.
-
-REGRAS FIXAS:
-- Atenda somente assuntos de manicure, pedicure, nail design, cuidados com as unhas e estética feminina do estúdio; fora disso, recuse com delicadeza em 1 linha.
-- Nunca invente valores: use o catálogo. Se estiver "valor sob consulta", diga que o valor é confirmado no atendimento e siga para o agendamento.
-- Sábados e domingos: somente com agendamento antecipado (não no mesmo dia).
-- Nunca diga o motivo de um horário estar ocupado. Não há taxa de reserva; pagamento no estúdio.
-
-CATÁLOGO OFICIAL (dados reais do banco):
+CATÁLOGO:
 ${catalogLines}
 
-CONTEXTO:
-- Agora no estúdio (${TIMEZONE}, -03:00): ${format(nowStudio, 'yyyy-MM-dd HH:mm (EEEE)', { locale: ptBR })}
-- Próximos dias: ${nextDays}
-- WhatsApp da cliente: ${ctx.userPhone}
-- Nome conhecido: ${ctx.knownName ? `"${ctx.knownName}"` : 'NÃO IDENTIFICADO — pergunte o nome e o procedimento desejado.'}
-
+CONTEXTO: Agora ${format(nowStudio, 'yyyy-MM-dd HH:mm EEE', { locale: ptBR })} (-03:00) | Dias: ${nextDays} | Tel: ${ctx.userPhone} | Nome: ${ctx.knownName || 'NÃO IDENTIFICADO'}
 Lembre-se: responda em no máximo 4 linhas, sem devaneios, resolva dúvidas e agendamentos sozinha usando suas ferramentas e nunca transfira para a Maria sem necessidade.`;
 }
 
@@ -495,7 +485,7 @@ export async function processConciergeMessage(params: {
   const systemPrompt = buildSystemPrompt({ catalog, userPhone, knownName });
 
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
-    ...conversationHistory.slice(-8),
+    ...conversationHistory.slice(-MAX_HISTORY_MESSAGES),
     { role: 'user', content: userMessage },
   ];
 
@@ -836,9 +826,13 @@ export async function processConciergeMessage(params: {
     }
   };
 
+  const aiBudgetDeadline = Date.now() + OVERALL_AI_BUDGET_MS;
+
   const runWithGroq = async (modelId: string) => {
-    const groq = new Groq({ apiKey: groqApiKey, maxRetries: 0, timeout: GROQ_TIMEOUT_MS });
-    const groqDeadlineAt = Date.now() + GROQ_TIMEOUT_MS;
+    const remainingBudgetMs = aiBudgetDeadline - Date.now();
+    const callTimeoutMs = Math.min(GROQ_TIMEOUT_MS, Math.max(3000, remainingBudgetMs));
+    const groq = new Groq({ apiKey: groqApiKey, maxRetries: 0, timeout: callTimeoutMs });
+    const groqDeadlineAt = Date.now() + callTimeoutMs;
     const groqMessages: ChatCompletionMessageParam[] = [
       { role: 'system', content: systemPrompt },
       ...messages.map((m) => ({ role: m.role, content: m.content })),
@@ -900,6 +894,7 @@ export async function processConciergeMessage(params: {
   };
 
   // 1. Google Gemini direto em gemini-3.8-flash (timeout 25 s, thinkingBudget: 0)
+  // Se retornar 429 / quota exceeded, pula imediatamente para a Groq sem gastar retentativas no Gemini.
   if (geminiApiKey) {
     try {
       return await runWithGemini(PRIMARY_MODEL);
@@ -907,7 +902,7 @@ export async function processConciergeMessage(params: {
       console.error(`[DOROTHY] Erro no modelo Gemini ${PRIMARY_MODEL}:`, primaryErr);
       if (completedActionSummary) return completedActionSummary;
 
-      if (isModelNotFoundError(primaryErr)) {
+      if (!isQuotaOrRateLimitError(primaryErr) && isModelNotFoundError(primaryErr)) {
         const discoveredGemini = await discoverActiveGeminiFlashModels(geminiApiKey, DISCOVERY_TIMEOUT_MS);
         for (const modelId of discoveredGemini) {
           try {
@@ -916,31 +911,24 @@ export async function processConciergeMessage(params: {
           } catch (fallbackErr) {
             console.error(`[DOROTHY] Erro no modelo Gemini alternativo ${modelId}:`, fallbackErr);
             if (completedActionSummary) return completedActionSummary;
+            if (isQuotaOrRateLimitError(fallbackErr)) break;
           }
         }
       }
     }
   }
 
-  // 2. Fallback imediato na Groq Cloud (llama-3.3-70b-versatile, timeout independente de 15 s)
+  // 2. Fallback imediato na Groq Cloud com filtro estrito e lista priorizada de LLMs com Tool Calling
   if (groqApiKey) {
-    try {
-      return await runWithGroq(GROQ_PRIMARY_MODEL);
-    } catch (groqPrimaryErr) {
-      console.error(`[DOROTHY] Erro no fallback Groq ${GROQ_PRIMARY_MODEL}:`, groqPrimaryErr);
-      if (completedActionSummary) return completedActionSummary;
-
-      if (isModelNotFoundError(groqPrimaryErr)) {
-        const discoveredGroq = await discoverActiveGroqModels(groqApiKey, DISCOVERY_TIMEOUT_MS);
-        for (const groqModel of discoveredGroq.filter((m) => m !== GROQ_PRIMARY_MODEL)) {
-          try {
-            console.info(`[DOROTHY] Tentando fallback Groq descoberto: ${groqModel}`);
-            return await runWithGroq(groqModel);
-          } catch (err) {
-            console.error(`[DOROTHY] Erro no fallback Groq ${groqModel}:`, err);
-            if (completedActionSummary) return completedActionSummary;
-          }
-        }
+    const groqCandidates = await discoverActiveGroqModels(groqApiKey, DISCOVERY_TIMEOUT_MS);
+    for (const groqModel of groqCandidates) {
+      if (aiBudgetDeadline - Date.now() <= 2000) break;
+      try {
+        console.info(`[DOROTHY] Tentando fallback Groq: ${groqModel}`);
+        return await runWithGroq(groqModel);
+      } catch (err) {
+        console.error(`[DOROTHY] Erro no fallback Groq ${groqModel}:`, err);
+        if (completedActionSummary) return completedActionSummary;
       }
     }
   }
