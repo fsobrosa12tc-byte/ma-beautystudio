@@ -156,10 +156,53 @@ export async function GET(req: NextRequest) {
   }
 }
 
+async function handleEditAppointment(body: Record<string, unknown>) {
+  if (!body.agendamentoId) {
+    return NextResponse.json({ error: 'ID do agendamento obrigatório' }, { status: 400 });
+  }
+
+  let novaDataHoraInicioIso: string | undefined;
+  const novaData = typeof body.novaData === 'string' ? body.novaData.trim() : '';
+  const novoHorario = typeof body.novoHorario === 'string' ? body.novoHorario.trim() : '';
+  if (novaData && novoHorario) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(novaData) || !/^\d{2}:\d{2}$/.test(novoHorario)) {
+      return NextResponse.json({ error: 'Formato inválido para novaData (YYYY-MM-DD) ou novoHorario (HH:mm)' }, { status: 400 });
+    }
+    novaDataHoraInicioIso = fromZonedTime(`${novaData}T${novoHorario}:00`, TIMEZONE).toISOString();
+  }
+
+  const res = await updateAppointmentEvent({
+    agendamentoId: String(body.agendamentoId),
+    novoNomeCliente: typeof body.novoNomeCliente === 'string' ? body.novoNomeCliente : undefined,
+    novoTelefone: typeof body.novoTelefone === 'string' ? body.novoTelefone : undefined,
+    novoServicoNome: typeof body.novoServicoNome === 'string' ? body.novoServicoNome : undefined,
+    novaDataHoraInicioIso,
+  });
+
+  if (!res.success) {
+    return NextResponse.json({ error: res.error || 'Falha ao editar agendamento' }, { status: 409 });
+  }
+  return NextResponse.json(res);
+}
+
+async function handleCancelAppointment(agendamentoId: string | null | undefined, motivo?: string) {
+  if (!agendamentoId) {
+    return NextResponse.json({ error: 'ID do agendamento obrigatório' }, { status: 400 });
+  }
+  const res = await cancelAppointmentEvent({
+    agendamentoId: String(agendamentoId),
+    motivo: motivo || 'Cancelado pelo painel /admin',
+  });
+  if (!res.success) {
+    return NextResponse.json({ error: res.error || 'Falha ao cancelar agendamento' }, { status: 500 });
+  }
+  return NextResponse.json({ success: true });
+}
+
 /**
  * PATCH /api/admin/agenda
  * - action: 'update_config' -> atualiza liberarSabado / liberarDomingo / expediente
- * - action: 'edit_appointment' -> corrige Nome, Telefone ou Serviço no Supabase + Google Calendar
+ * - action: 'edit_appointment' -> corrige Nome, Telefone, Serviço e/ou Data/Horário no Supabase + Google Calendar
  * - action: 'cancel_appointment' -> cancela agendamento no Google Calendar + Supabase
  */
 export async function PATCH(req: NextRequest) {
@@ -167,7 +210,7 @@ export async function PATCH(req: NextRequest) {
   if (!auth.ok) return auth.response;
 
   try {
-    const body = await req.json();
+    const body = (await req.json()) as Record<string, unknown>;
     const action = body?.action;
 
     if (action === 'update_config') {
@@ -182,38 +225,50 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (action === 'edit_appointment') {
-      if (!body.agendamentoId) {
-        return NextResponse.json({ error: 'ID do agendamento obrigatório' }, { status: 400 });
-      }
-      const res = await updateAppointmentEvent({
-        agendamentoId: String(body.agendamentoId),
-        novoNomeCliente: typeof body.novoNomeCliente === 'string' ? body.novoNomeCliente : undefined,
-        novoTelefone: typeof body.novoTelefone === 'string' ? body.novoTelefone : undefined,
-        novoServicoNome: typeof body.novoServicoNome === 'string' ? body.novoServicoNome : undefined,
-      });
-      if (!res.success) {
-        return NextResponse.json({ error: res.error || 'Falha ao editar agendamento' }, { status: 409 });
-      }
-      return NextResponse.json(res);
+      return await handleEditAppointment(body);
     }
 
     if (action === 'cancel_appointment') {
-      if (!body.agendamentoId) {
-        return NextResponse.json({ error: 'ID do agendamento obrigatório' }, { status: 400 });
-      }
-      const res = await cancelAppointmentEvent({
-        agendamentoId: String(body.agendamentoId),
-        motivo: typeof body.motivo === 'string' ? body.motivo : 'Cancelado pelo painel /admin',
-      });
-      if (!res.success) {
-        return NextResponse.json({ error: res.error || 'Falha ao cancelar agendamento' }, { status: 500 });
-      }
-      return NextResponse.json({ success: true });
+      return await handleCancelAppointment(
+        typeof body.agendamentoId === 'string' ? body.agendamentoId : undefined,
+        typeof body.motivo === 'string' ? body.motivo : undefined
+      );
     }
 
     return NextResponse.json({ error: 'Ação inválida' }, { status: 400 });
   } catch (err) {
     console.error('Erro /api/admin/agenda PATCH:', err);
     return NextResponse.json({ error: 'Falha ao processar alteração na agenda' }, { status: 500 });
+  }
+}
+
+/** PUT /api/admin/agenda — alias REST para editar agendamento (Supabase + Google Calendar). */
+export async function PUT(req: NextRequest) {
+  const auth = await requireAdminApi();
+  if (!auth.ok) return auth.response;
+
+  try {
+    const body = (await req.json()) as Record<string, unknown>;
+    return await handleEditAppointment(body);
+  } catch (err) {
+    console.error('Erro /api/admin/agenda PUT:', err);
+    return NextResponse.json({ error: 'Falha ao editar agendamento' }, { status: 500 });
+  }
+}
+
+/** DELETE /api/admin/agenda — remove do Google Calendar e cancela no Supabase. */
+export async function DELETE(req: NextRequest) {
+  const auth = await requireAdminApi();
+  if (!auth.ok) return auth.response;
+
+  try {
+    const queryId = req.nextUrl.searchParams.get('id');
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    const agendamentoId = typeof body.agendamentoId === 'string' ? body.agendamentoId : queryId;
+    const motivo = typeof body.motivo === 'string' ? body.motivo : undefined;
+    return await handleCancelAppointment(agendamentoId, motivo);
+  } catch (err) {
+    console.error('Erro /api/admin/agenda DELETE:', err);
+    return NextResponse.json({ error: 'Falha ao cancelar agendamento' }, { status: 500 });
   }
 }

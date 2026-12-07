@@ -257,6 +257,50 @@ export async function getAvailableSlots(
 }
 
 /**
+ * Busca até `limit` próximos dias úteis/abertos com horários disponíveis.
+ * Também verifica o dia imediatamente anterior caso ainda seja futuro (ex.: cliente pediu Sábado e Sexta ainda está livre).
+ */
+export async function findNextOpenDaysList(
+  targetDateStr: string,
+  durationMinutes: number = 60,
+  limit: number = 2,
+  maxDaysAhead: number = 14
+): Promise<SuggestedDaySlots[]> {
+  const results: SuggestedDaySlots[] = [];
+  const todayIso = getStudioDateParts(new Date(), TIMEZONE).isoDate;
+  const baseNoonUtc = new Date(`${targetDateStr}T15:00:00.000Z`);
+
+  const prevDate = new Date(baseNoonUtc.getTime() - 24 * 60 * 60 * 1000);
+  const prevIso = getStudioDateParts(prevDate, TIMEZONE).isoDate;
+  if (prevIso >= todayIso) {
+    const prevAvail = await getAvailableSlots(prevIso, durationMinutes);
+    if (prevAvail.success && !prevAvail.blockedDay && prevAvail.slots.length > 0) {
+      results.push({
+        data: prevAvail.data,
+        dataIso: prevAvail.dataIso,
+        diaSemana: prevAvail.diaSemana,
+        horarios: prevAvail.slots.slice(0, 4).map((s) => s.formattedTime),
+      });
+    }
+  }
+
+  for (let offset = 1; offset <= maxDaysAhead && results.length < limit; offset++) {
+    const nextDate = new Date(baseNoonUtc.getTime() + offset * 24 * 60 * 60 * 1000);
+    const nextIso = getStudioDateParts(nextDate, TIMEZONE).isoDate;
+    const avail = await getAvailableSlots(nextIso, durationMinutes);
+    if (avail.success && !avail.blockedDay && avail.slots.length > 0) {
+      results.push({
+        data: avail.data,
+        dataIso: avail.dataIso,
+        diaSemana: avail.diaSemana,
+        horarios: avail.slots.slice(0, 4).map((s) => s.formattedTime),
+      });
+    }
+  }
+  return results;
+}
+
+/**
  * Busca o próximo dia útil/aberto com horários disponíveis a partir de `fromDateStr`.
  */
 export async function findNextAvailableDaySlots(
@@ -522,20 +566,23 @@ export async function createAppointmentEvent(params: {
 }
 
 /**
- * Edita Nome, Telefone ou Serviço de um agendamento existente no Supabase e no Google Calendar.
+ * Edita Nome, Telefone, Serviço e/ou Data/Horário de um agendamento existente no Supabase e no Google Calendar.
  */
 export async function updateAppointmentEvent(params: {
   agendamentoId: string;
   novoNomeCliente?: string;
   novoTelefone?: string;
   novoServicoNome?: string;
+  novaDataHoraInicioIso?: string;
 }): Promise<{
   success: boolean;
-  motivo?: 'HORARIO_OCUPADO' | 'ERRO_VALIDACAO' | 'ERRO_INTERNO';
+  motivo?: 'HORARIO_OCUPADO' | 'DIA_FECHADO' | 'FORA_EXPEDIENTE' | 'ERRO_VALIDACAO' | 'ERRO_INTERNO';
   sugestoes?: SuggestedDaySlots | null;
   clienteNome?: string;
   clienteTelefone?: string;
   servicoNome?: string;
+  dataHoraInicio?: string;
+  dataHoraFim?: string;
   error?: string;
 }> {
   try {
@@ -589,11 +636,22 @@ export async function updateAppointmentEvent(params: {
       finalDuracao = match.duracao_minutos;
     }
 
-    const startDateTime = new Date(ag.data_hora_inicio as string);
+    const originalStart = new Date(ag.data_hora_inicio as string);
+    let startDateTime = originalStart;
+    if (params.novaDataHoraInicioIso) {
+      const parsedNewStart = new Date(params.novaDataHoraInicioIso);
+      if (Number.isNaN(parsedNewStart.getTime())) {
+        return { success: false, motivo: 'ERRO_VALIDACAO', error: 'Nova data/horário inválidos.' };
+      }
+      startDateTime = parsedNewStart;
+    }
+
+    const startChanged = startDateTime.getTime() !== originalStart.getTime();
+    const serviceChanged = finalServicoId !== ag.servico_id;
     const newEndDateTime = addMinutes(startDateTime, finalDuracao);
 
-    // Se a duração aumentou (novo serviço mais longo), revalida se não invade o próximo horário!
-    if (finalServicoId !== ag.servico_id) {
+    // Se mudou data/horário ou serviço, revalida disponibilidade real sem conflitar consigo mesmo
+    if (startChanged || serviceChanged) {
       const check = await validateSlotBeforeWrite({
         startDateTime,
         durationMinutes: finalDuracao,
@@ -603,8 +661,8 @@ export async function updateAppointmentEvent(params: {
       if (!check.ok) {
         return {
           success: false,
-          motivo: 'HORARIO_OCUPADO',
-          error: `O serviço ${finalServicoNome} (${finalDuracao} min) conflita com o próximo horário.`,
+          motivo: check.motivo,
+          error: check.error,
           sugestoes: check.sugestoes,
         };
       }
@@ -641,15 +699,20 @@ export async function updateAppointmentEvent(params: {
       .update({
         cliente_id: finalClienteId,
         servico_id: finalServicoId,
+        data_hora_inicio: startDateTime.toISOString(),
         data_hora_fim: newEndDateTime.toISOString(),
+        ...(startChanged ? { lembrete_24h_enviado: false, lembrete_2h_enviado: false } : {}),
       })
       .eq('id', ag.id);
 
     if (updErr) {
+      if (updErr.code === '23P01' || /exclusion|agendamentos_sem_sobreposicao/i.test(updErr.message || '')) {
+        return { success: false, motivo: 'HORARIO_OCUPADO', error: 'Esse horário já está ocupado.' };
+      }
       throw new Error(updErr.message);
     }
 
-    // Atualiza título, descrição e duração no Google Calendar
+    // Sincroniza título, descrição e horário no Google Calendar (events.patch usando google_event_id)
     if (ag.google_event_id && calendarId) {
       const eventDescription = [
         `Procedimento: ${finalServicoNome}`,
@@ -661,16 +724,20 @@ export async function updateAppointmentEvent(params: {
         .filter(Boolean)
         .join('\n');
 
-      await calendar.events.patch({
-        calendarId,
-        eventId: ag.google_event_id,
-        requestBody: {
-          summary: `MA Studio: ${finalServicoNome} - ${finalNome}`,
-          description: eventDescription,
-          start: { dateTime: startDateTime.toISOString(), timeZone: TIMEZONE },
-          end: { dateTime: newEndDateTime.toISOString(), timeZone: TIMEZONE },
-        },
-      });
+      try {
+        await calendar.events.patch({
+          calendarId,
+          eventId: ag.google_event_id,
+          requestBody: {
+            summary: `MA Studio: ${finalServicoNome} - ${finalNome}`,
+            description: eventDescription,
+            start: { dateTime: startDateTime.toISOString(), timeZone: TIMEZONE },
+            end: { dateTime: newEndDateTime.toISOString(), timeZone: TIMEZONE },
+          },
+        });
+      } catch (calErr) {
+        console.warn('Aviso ao sincronizar patch no Google Calendar:', calErr);
+      }
     }
 
     return {
@@ -678,6 +745,8 @@ export async function updateAppointmentEvent(params: {
       clienteNome: finalNome,
       clienteTelefone: finalTelefone,
       servicoNome: finalServicoNome,
+      dataHoraInicio: startDateTime.toISOString(),
+      dataHoraFim: newEndDateTime.toISOString(),
     };
   } catch (error: unknown) {
     console.error('Erro em updateAppointmentEvent:', error);

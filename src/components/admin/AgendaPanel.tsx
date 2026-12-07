@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarDays,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -88,6 +89,8 @@ const todayYmdInStudio = () => new Date().toLocaleDateString('en-CA', { timeZone
 const hm = (iso: string) =>
   new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: TZ });
 
+const ymdOfIso = (iso: string) => new Date(iso).toLocaleDateString('en-CA', { timeZone: TZ });
+
 const dayLabelPt = (ymd: string) => {
   const noon = new Date(`${ymd}T15:00:00.000Z`);
   return noon.toLocaleDateString('pt-BR', {
@@ -115,10 +118,17 @@ const parseMinutes = (hmStr: string) => {
 const formatMinutes = (mins: number) =>
   `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`;
 
+const toWhatsAppUrl = (phone: string) => {
+  const digits = phone.replace(/\D/g, '');
+  if (!digits) return '';
+  const withCountry = digits.startsWith('55') ? digits : `55${digits}`;
+  return `https://wa.me/${withCountry}`;
+};
+
 export const AgendaPanel: React.FC = () => {
   const todayIso = useMemo(() => todayYmdInStudio(), []);
   const [month, setMonth] = useState<string>(() => todayIso.slice(0, 7));
-  const [selectedDay, setSelectedDay] = useState<string>(() => todayIso);
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [config, setConfig] = useState<StudioConfigState>(DEFAULT_CONFIG);
   const [servicos, setServicos] = useState<ServiceOption[]>([]);
   const [items, setItems] = useState<Agendamento[]>([]);
@@ -127,17 +137,52 @@ export const AgendaPanel: React.FC = () => {
   const [refreshing, setRefreshing] = useState(false);
   const [savingConfig, setSavingConfig] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [editing, setEditing] = useState<{
     id: string;
     nome: string;
     telefone: string;
     servico: string;
+    data: string;
+    horario: string;
   } | null>(null);
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const monthRef = useRef(month);
   monthRef.current = month;
+  const modalBodyRef = useRef<HTMLDivElement>(null);
+
+  const showToast = useCallback((type: 'success' | 'error', text: string) => {
+    setToast({ type, text });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4500);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // Fechar modal com tecla Esc
+  useEffect(() => {
+    if (!selectedDay) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedDay(null);
+        setEditing(null);
+        setConfirmCancelId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedDay]);
+
+  const closeModal = () => {
+    setSelectedDay(null);
+    setEditing(null);
+    setConfirmCancelId(null);
+  };
 
   const load = useCallback(async (targetMonth: string, silent = false) => {
     if (silent) {
@@ -214,31 +259,50 @@ export const AgendaPanel: React.FC = () => {
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Falha ao salvar configuração');
       if (json.config) setConfig(json.config);
+      showToast(
+        'success',
+        `${field === 'liberarSabado' ? 'Sábados' : 'Domingos'} ${nextValue ? 'liberados' : 'bloqueados'} com sucesso.`
+      );
     } catch (e: unknown) {
       setConfig((prev) => ({ ...prev, [field]: !nextValue }));
-      setError(e instanceof Error ? e.message : 'Falha ao atualizar funcionamento');
+      showToast('error', e instanceof Error ? e.message : 'Falha ao atualizar funcionamento');
     } finally {
       setSavingConfig(null);
     }
   };
 
-  const handleCancelAppointment = async (ag: Agendamento) => {
-    if (!window.confirm(`Cancelar o horário de ${ag.clienteNome} (${ag.servico} às ${hm(ag.inicio)})?`)) return;
+  const handleConfirmCancel = async (ag: Agendamento) => {
     setBusyId(ag.id);
     try {
-      const res = await fetch('/api/admin/agenda', {
-        method: 'PATCH',
+      const res = await fetch(`/api/admin/agenda?id=${encodeURIComponent(ag.id)}`, {
+        method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'cancel_appointment', agendamentoId: ag.id }),
+        body: JSON.stringify({ agendamentoId: ag.id, motivo: 'Cancelado pelo painel /admin' }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Falha ao cancelar');
+      if (!res.ok) throw new Error(json.error || 'Falha ao cancelar agendamento');
+      setConfirmCancelId(null);
+      if (editing?.id === ag.id) setEditing(null);
       await load(month, true);
+      showToast('success', `Agendamento de ${ag.clienteNome} cancelado e horário liberado.`);
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Falha ao cancelar agendamento');
+      showToast('error', e instanceof Error ? e.message : 'Falha ao cancelar agendamento');
     } finally {
       setBusyId(null);
     }
+  };
+
+  const handleOpenEdit = (ag: Agendamento) => {
+    setConfirmCancelId(null);
+    setEditing({
+      id: ag.id,
+      nome: ag.clienteNome,
+      telefone: ag.clienteTelefone,
+      servico: ag.servico,
+      data: ymdOfIso(ag.inicio),
+      horario: hm(ag.inicio),
+    });
+    modalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -255,23 +319,26 @@ export const AgendaPanel: React.FC = () => {
           novoNomeCliente: editing.nome,
           novoTelefone: editing.telefone,
           novoServicoNome: editing.servico,
+          novaData: editing.data,
+          novoHorario: editing.horario,
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Falha ao editar agendamento');
+      if (!res.ok) throw new Error(json.error || 'Falha ao salvar alterações');
+      const editedName = editing.nome;
       setEditing(null);
       await load(month, true);
+      showToast('success', `Agendamento de ${editedName} atualizado no Supabase e Google Calendar.`);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Falha ao salvar edição');
+      showToast('error', err instanceof Error ? err.message : 'Falha ao salvar alterações');
     } finally {
       setBusyId(null);
     }
   };
 
   const handleMonthChange = (delta: number) => {
-    const nextMonth = shiftMonth(month, delta);
-    setMonth(nextMonth);
-    setSelectedDay(nextMonth === todayIso.slice(0, 7) ? todayIso : `${nextMonth}-01`);
+    setMonth((prev) => shiftMonth(prev, delta));
+    closeModal();
   };
 
   const handleGoToday = () => {
@@ -305,7 +372,7 @@ export const AgendaPanel: React.FC = () => {
     return cells;
   }, [yearNum, monthNum, month, config.liberarSabado, config.liberarDomingo]);
 
-  // Agrupa agendamentos ativos e bloqueios por dia (YYYY-MM-DD)
+  // Agrupa agendamentos ativos, cancelados e bloqueios por dia (YYYY-MM-DD)
   const dayDataMap = useMemo(() => {
     const map: Record<
       string,
@@ -318,7 +385,7 @@ export const AgendaPanel: React.FC = () => {
     };
 
     for (const ag of items) {
-      const ymd = new Date(ag.inicio).toLocaleDateString('en-CA', { timeZone: TZ });
+      const ymd = ymdOfIso(ag.inicio);
       if (ag.status === 'cancelado') ensure(ymd).cancelled.push(ag);
       else ensure(ymd).active.push(ag);
     }
@@ -339,29 +406,33 @@ export const AgendaPanel: React.FC = () => {
     return map;
   }, [items, blocks, calendarCells]);
 
-  // Detalhamento horário a horário do dia selecionado
-  const selectedDayWeekday = useMemo(() => {
+  const selectedDayOpen = useMemo(() => {
+    if (!selectedDay) return true;
     const [y, m, d] = selectedDay.split('-').map(Number);
-    return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-  }, [selectedDay]);
+    const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+    return wd === 6 ? config.liberarSabado : wd === 0 ? config.liberarDomingo : true;
+  }, [selectedDay, config.liberarSabado, config.liberarDomingo]);
 
-  const selectedDayOpen =
-    selectedDayWeekday === 6
-      ? config.liberarSabado
-      : selectedDayWeekday === 0
-      ? config.liberarDomingo
-      : true;
+  const selectedDayEntries = useMemo(() => {
+    if (!selectedDay) return { active: [], cancelled: [], blocks: [] };
+    return dayDataMap[selectedDay] || { active: [], cancelled: [], blocks: [] };
+  }, [selectedDay, dayDataMap]);
 
-  const selectedDayEntries = dayDataMap[selectedDay] || { active: [], cancelled: [], blocks: [] };
-
+  // Constrói a grade horária do dia selecionado sem duplicar cards em slots intermediários
   const hourlySlots = useMemo(() => {
+    if (!selectedDay) return [];
     const startMin = parseMinutes(config.horarioInicio);
     const endMin = parseMinutes(config.horarioFim);
     const step = config.intervaloMinutos || 30;
+    const seenPrimaryAgIds = new Set<string>();
+    const seenPrimaryBlockIds = new Set<string>();
+
     const slots: Array<{
       time: string;
       agendamento?: Agendamento;
+      isContinuationAg?: boolean;
       bloqueio?: Bloqueio;
+      isContinuationBlock?: boolean;
     }> = [];
 
     for (let m = startMin; m < endMin; m += step) {
@@ -375,16 +446,37 @@ export const AgendaPanel: React.FC = () => {
         return s < slotEndMs && e > slotStartMs;
       });
 
-      const blMatch = !agMatch
-        ? selectedDayEntries.blocks.find((bl) => {
-            const s = new Date(bl.inicio).getTime();
-            const e = new Date(bl.fim).getTime();
-            return s < slotEndMs && e > slotStartMs;
-          })
-        : undefined;
+      if (agMatch) {
+        const isFirstAppearance = !seenPrimaryAgIds.has(agMatch.id);
+        seenPrimaryAgIds.add(agMatch.id);
+        slots.push({
+          time: timeStr,
+          agendamento: agMatch,
+          isContinuationAg: !isFirstAppearance,
+        });
+        continue;
+      }
 
-      slots.push({ time: timeStr, agendamento: agMatch, bloqueio: blMatch });
+      const blMatch = selectedDayEntries.blocks.find((bl) => {
+        const s = new Date(bl.inicio).getTime();
+        const e = new Date(bl.fim).getTime();
+        return s < slotEndMs && e > slotStartMs;
+      });
+
+      if (blMatch) {
+        const isFirstBlock = !seenPrimaryBlockIds.has(blMatch.id);
+        seenPrimaryBlockIds.add(blMatch.id);
+        slots.push({
+          time: timeStr,
+          bloqueio: blMatch,
+          isContinuationBlock: !isFirstBlock,
+        });
+        continue;
+      }
+
+      slots.push({ time: timeStr });
     }
+
     return slots;
   }, [config, selectedDay, selectedDayEntries]);
 
@@ -412,6 +504,21 @@ export const AgendaPanel: React.FC = () => {
           <span>Atualizar</span>
         </button>
       </div>
+
+      {/* Toast global discreto */}
+      {toast && !selectedDay && (
+        <div
+          role="status"
+          className={`rounded-xl px-4 py-2.5 text-xs border flex items-center gap-2 ${
+            toast.type === 'success'
+              ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+              : 'bg-red-500/15 border-red-400/35 text-red-200'
+          }`}
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{toast.text}</span>
+        </div>
+      )}
 
       {/* Chaves de Funcionamento no Fim de Semana (Persistido no Supabase) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -465,7 +572,7 @@ export const AgendaPanel: React.FC = () => {
         })}
       </div>
 
-      {/* Barra de Navegação do Mês */}
+      {/* Calendário Mensal Interativo */}
       <div className="rounded-2xl border border-[#D4AF37]/25 bg-[#1c191a]/70 p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -497,15 +604,20 @@ export const AgendaPanel: React.FC = () => {
           </button>
         </div>
 
+        <p className="text-[11px] text-[#D5D0CC]/65">
+          Toque em qualquer dia do calendário para abrir a agenda detalhada horário a horário.
+        </p>
+
         {loading && (
           <div className="flex items-center gap-2 text-sm text-[#D5D0CC] py-6">
             <Loader2 className="w-4 h-4 animate-spin" /> Carregando calendário…
           </div>
         )}
 
-        {error && <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-xl px-3 py-2">{error}</p>}
+        {error && (
+          <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-xl px-3 py-2">{error}</p>
+        )}
 
-        {/* Grade de Calendário Mensal (7 colunas: Dom a Sáb) */}
         {!loading && (
           <div>
             <div className="grid grid-cols-7 gap-1 sm:gap-2 mb-1.5 text-center">
@@ -531,7 +643,11 @@ export const AgendaPanel: React.FC = () => {
                   <button
                     key={cell.ymd}
                     type="button"
-                    onClick={() => setSelectedDay(cell.ymd!)}
+                    onClick={() => {
+                      setEditing(null);
+                      setConfirmCancelId(null);
+                      setSelectedDay(cell.ymd!);
+                    }}
                     className={`min-h-[68px] sm:min-h-[92px] rounded-xl border p-1.5 sm:p-2 text-left flex flex-col justify-between transition ${
                       isSelected
                         ? 'border-[#D4AF37] bg-[#D4AF37]/15 ring-1 ring-[#D4AF37]/60'
@@ -592,204 +708,336 @@ export const AgendaPanel: React.FC = () => {
         )}
       </div>
 
-      {/* Detalhamento Horário a Horário do Dia Selecionado */}
-      <div className="rounded-2xl border border-[#D4AF37]/25 bg-[#1c191a]/80 p-4 sm:p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#272425] pb-3">
-          <div>
-            <p className="text-[11px] uppercase tracking-widest text-[#C08478]">Detalhamento do Dia</p>
-            <h3 className="font-serif text-lg text-[#FAF7F5] capitalize">{dayLabelPt(selectedDay)}</h3>
-          </div>
-          <span
-            className={`text-xs px-3 py-1 rounded-full border ${
-              selectedDayOpen
-                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30'
-                : 'bg-stone-500/15 text-stone-300 border-stone-500/30'
-            }`}
+      {/* Modal Flutuante Profissional com Tela Ofuscada ao Clicar no Dia */}
+      {selectedDay && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-day-title"
+          onClick={closeModal}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-3xl max-h-[88vh] flex flex-col bg-[#141213] border border-[#D4AF37]/30 rounded-2xl shadow-2xl shadow-black/80 overflow-hidden"
           >
-            {selectedDayOpen ? `Aberto • ${config.horarioInicio} às ${config.horarioFim}` : 'Bloqueado (Fim de semana)'}
-          </span>
-        </div>
+            {/* Cabeçalho Fixo do Modal */}
+            <div className="px-6 py-4 border-b border-stone-800/80 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[10px] font-semibold tracking-[0.2em] text-[#D4AF37] uppercase">
+                  AGENDA DO DIA
+                </p>
+                <h3 id="modal-day-title" className="text-lg font-bold text-stone-100 capitalize truncate">
+                  {dayLabelPt(selectedDay)}
+                </h3>
+              </div>
 
-        {/* Formulário inline de edição (Nome, Telefone, Serviço) */}
-        {editing && (
-          <form onSubmit={handleSaveEdit} className="rounded-xl border border-[#D4AF37]/40 bg-[#141213] p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-semibold uppercase tracking-wider text-[#D4AF37]">
-                Editar Agendamento
-              </p>
-              <button
-                type="button"
-                onClick={() => setEditing(null)}
-                className="text-[#D5D0CC] hover:text-[#FAF7F5]"
-                aria-label="Fechar edição"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <input
-                type="text"
-                required
-                value={editing.nome}
-                onChange={(e) => setEditing({ ...editing, nome: e.target.value })}
-                placeholder="Nome da cliente"
-                className="min-h-[42px] px-3 rounded-lg bg-[#1c191a] border border-[#272425] text-xs text-[#FAF7F5]"
-              />
-              <input
-                type="text"
-                required
-                value={editing.telefone}
-                onChange={(e) => setEditing({ ...editing, telefone: e.target.value })}
-                placeholder="Telefone WhatsApp"
-                className="min-h-[42px] px-3 rounded-lg bg-[#1c191a] border border-[#272425] text-xs text-[#FAF7F5]"
-              />
-              <select
-                value={editing.servico}
-                onChange={(e) => setEditing({ ...editing, servico: e.target.value })}
-                className="min-h-[42px] px-3 rounded-lg bg-[#1c191a] border border-[#272425] text-xs text-[#FAF7F5]"
-              >
-                {servicos.length > 0 ? (
-                  servicos.map((sv) => (
-                    <option key={sv.nome} value={sv.nome}>
-                      {sv.nome} ({sv.duracaoMinutos}m)
-                    </option>
-                  ))
-                ) : (
-                  <option value={editing.servico}>{editing.servico}</option>
-                )}
-              </select>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setEditing(null)}
-                className="min-h-[40px] px-3 rounded-lg border border-[#272425] text-xs text-[#D5D0CC]"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={busyId === editing.id}
-                className="min-h-[40px] px-4 rounded-lg bg-[#D4AF37] text-[#141213] text-xs font-semibold"
-              >
-                {busyId === editing.id ? 'Salvando…' : 'Salvar Alterações'}
-              </button>
-            </div>
-          </form>
-        )}
-
-        {/* Grade Horário a Horário */}
-        <div className="space-y-2">
-          {hourlySlots.map(({ time, agendamento, bloqueio }) => {
-            if (agendamento) {
-              const st = STATUS_STYLE[agendamento.status];
-              return (
-                <div
-                  key={time}
-                  className="rounded-xl border border-[#D4AF37]/30 bg-[#141213] p-3.5 space-y-2.5"
+              <div className="flex items-center gap-2.5 shrink-0">
+                <span
+                  className={`text-xs px-3 py-1 rounded-full border font-medium ${
+                    selectedDayOpen
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-400/35'
+                  }`}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="flex items-center gap-2 font-serif text-base text-[#D4AF37]">
-                      <Clock className="w-3.5 h-3.5" />
-                      {time} <span className="text-xs text-[#D5D0CC]/60 font-sans">({hm(agendamento.inicio)} – {hm(agendamento.fim)})</span>
+                  {selectedDayOpen ? `Aberto • ${config.horarioInicio} às ${config.horarioFim}` : 'Dia Bloqueado'}
+                </span>
+                <button
+                  type="button"
+                  onClick={closeModal}
+                  aria-label="Fechar modal"
+                  className="w-9 h-9 rounded-xl border border-stone-800 bg-[#1c191a] text-stone-300 hover:text-[#D4AF37] hover:border-[#D4AF37]/40 inline-flex items-center justify-center transition"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Corpo Rolável do Modal */}
+            <div ref={modalBodyRef} className="p-6 overflow-y-auto space-y-3 flex-1">
+              {toast && (
+                <div
+                  role="status"
+                  className={`rounded-xl px-4 py-2.5 text-xs border flex items-center gap-2 ${
+                    toast.type === 'success'
+                      ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                      : 'bg-red-500/15 border-red-400/35 text-red-200'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{toast.text}</span>
+                </div>
+              )}
+
+              {/* Formulário de Edição no Topo do Modal */}
+              {editing && (
+                <form
+                  onSubmit={handleSaveEdit}
+                  className="rounded-xl border border-[#D4AF37]/40 bg-[#1c191a] p-4 space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#D4AF37]">
+                      Editar Agendamento
                     </p>
-                    <span className={`text-[11px] px-2.5 py-0.5 rounded-full border ${st.cls}`}>
-                      {st.label}
+                    <button
+                      type="button"
+                      onClick={() => setEditing(null)}
+                      className="text-[#D5D0CC] hover:text-[#FAF7F5]"
+                      aria-label="Fechar edição"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-stone-400">Nome da cliente</span>
+                      <input
+                        type="text"
+                        required
+                        value={editing.nome}
+                        onChange={(e) => setEditing({ ...editing, nome: e.target.value })}
+                        placeholder="Nome da cliente"
+                        className="w-full min-h-[42px] px-3 rounded-lg bg-[#141213] border border-[#272425] focus:border-[#D4AF37] outline-none text-xs text-[#FAF7F5]"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-stone-400">Telefone (WhatsApp)</span>
+                      <input
+                        type="text"
+                        required
+                        value={editing.telefone}
+                        onChange={(e) => setEditing({ ...editing, telefone: e.target.value })}
+                        placeholder="5555999999999"
+                        className="w-full min-h-[42px] px-3 rounded-lg bg-[#141213] border border-[#272425] focus:border-[#D4AF37] outline-none text-xs text-[#FAF7F5]"
+                      />
+                    </label>
+                    <label className="block space-y-1 sm:col-span-2">
+                      <span className="text-[11px] text-stone-400">Serviço</span>
+                      <select
+                        value={editing.servico}
+                        onChange={(e) => setEditing({ ...editing, servico: e.target.value })}
+                        className="w-full min-h-[42px] px-3 rounded-lg bg-[#141213] border border-[#272425] focus:border-[#D4AF37] outline-none text-xs text-[#FAF7F5]"
+                      >
+                        {servicos.length > 0 ? (
+                          servicos.map((sv) => (
+                            <option key={sv.nome} value={sv.nome}>
+                              {sv.nome} ({sv.duracaoMinutos}m)
+                            </option>
+                          ))
+                        ) : (
+                          <option value={editing.servico}>{editing.servico}</option>
+                        )}
+                      </select>
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-stone-400">Data</span>
+                      <input
+                        type="date"
+                        required
+                        value={editing.data}
+                        onChange={(e) => setEditing({ ...editing, data: e.target.value })}
+                        className="w-full min-h-[42px] px-3 rounded-lg bg-[#141213] border border-[#272425] focus:border-[#D4AF37] outline-none text-xs text-[#FAF7F5]"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-stone-400">Horário</span>
+                      <input
+                        type="time"
+                        required
+                        step={300}
+                        value={editing.horario}
+                        onChange={(e) => setEditing({ ...editing, horario: e.target.value })}
+                        className="w-full min-h-[42px] px-3 rounded-lg bg-[#141213] border border-[#272425] focus:border-[#D4AF37] outline-none text-xs text-[#FAF7F5]"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setEditing(null)}
+                      className="min-h-[40px] px-3.5 rounded-lg border border-[#272425] text-xs text-[#D5D0CC]"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busyId === editing.id}
+                      className="min-h-[40px] px-4 rounded-lg bg-[#D4AF37] text-[#141213] text-xs font-semibold disabled:opacity-60"
+                    >
+                      {busyId === editing.id ? 'Salvando…' : 'Salvar Alterações'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* Lista Horário a Horário */}
+              {hourlySlots.map(({ time, agendamento, isContinuationAg, bloqueio, isContinuationBlock }) => {
+                if (agendamento && isContinuationAg) {
+                  return (
+                    <div
+                      key={`${time}-cont`}
+                      className="rounded-xl border border-[#D4AF37]/15 bg-[#1c191a]/30 px-4 py-2 flex items-center justify-between gap-2"
+                    >
+                      <span className="font-serif text-sm text-[#D4AF37]/70">{time}</span>
+                      <span className="text-xs text-stone-400 truncate">
+                        Em atendimento ({agendamento.clienteNome} • até {hm(agendamento.fim)})
+                      </span>
+                    </div>
+                  );
+                }
+
+                if (agendamento) {
+                  const st = STATUS_STYLE[agendamento.status];
+                  const waUrl = toWhatsAppUrl(agendamento.clienteTelefone);
+                  const isConfirmingCancel = confirmCancelId === agendamento.id;
+
+                  return (
+                    <div
+                      key={time}
+                      className="rounded-xl border border-[#D4AF37]/30 bg-[#1c191a]/70 p-4 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="flex items-center gap-2 font-serif text-base text-[#D4AF37]">
+                          <Clock className="w-3.5 h-3.5" />
+                          {hm(agendamento.inicio)} – {hm(agendamento.fim)}
+                        </p>
+                        <span className={`text-[11px] px-2.5 py-0.5 rounded-full border ${st.cls}`}>
+                          {st.label}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 text-xs">
+                        <p className="text-[#FAF7F5] font-medium">{agendamento.clienteNome}</p>
+                        <p className="text-[#D5D0CC]">{agendamento.clienteTelefone || 'Sem telefone'}</p>
+                        <p className="text-[#C08478]">{agendamento.servico}</p>
+                      </div>
+
+                      {isConfirmingCancel ? (
+                        <div className="rounded-lg border border-red-400/35 bg-red-500/10 p-3 flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs text-red-200">
+                            Confirmar cancelamento de <strong>{agendamento.clienteNome}</strong> às{' '}
+                            <strong>{hm(agendamento.inicio)}</strong>?
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmCancelId(null)}
+                              className="min-h-[36px] px-3 rounded-lg border border-stone-700 text-xs text-stone-200 hover:bg-stone-800"
+                            >
+                              Voltar
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === agendamento.id}
+                              onClick={() => handleConfirmCancel(agendamento)}
+                              className="min-h-[36px] px-3 rounded-lg bg-red-500/90 hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-60"
+                            >
+                              {busyId === agendamento.id ? 'Cancelando…' : 'Sim, Cancelar'}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          {waUrl && (
+                            <a
+                              href={waUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#D4AF37] to-[#C08478] text-[#141213] text-xs font-semibold"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" /> WhatsApp
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEdit(agendamento)}
+                            className="min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#D4AF37]/35 text-xs text-[#D4AF37] hover:bg-[#D4AF37]/10"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" /> Editar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId === agendamento.id}
+                            onClick={() => {
+                              setEditing(null);
+                              setConfirmCancelId(agendamento.id);
+                            }}
+                            className="min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-red-400/30 text-xs text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> Cancelar
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                if (bloqueio && isContinuationBlock) {
+                  return (
+                    <div
+                      key={`${time}-bl-cont`}
+                      className="rounded-xl border border-stone-800/70 bg-[#1c191a]/30 px-4 py-2 flex items-center justify-between gap-2"
+                    >
+                      <span className="font-serif text-sm text-[#D4AF37]/70">{time}</span>
+                      <span className="text-xs text-stone-400 truncate">
+                        Bloqueio em andamento ({bloqueio.titulo})
+                      </span>
+                    </div>
+                  );
+                }
+
+                if (bloqueio) {
+                  return (
+                    <div
+                      key={time}
+                      className="rounded-xl border border-[#272425] bg-[#1c191a]/70 px-4 py-3 flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="font-serif text-sm text-[#D4AF37] shrink-0">{time}</span>
+                        <span className="text-xs text-[#D5D0CC] truncate">{bloqueio.titulo}</span>
+                      </div>
+                      <span className="shrink-0 text-[11px] px-2.5 py-0.5 rounded-full border border-[#D4AF37]/30 bg-[#141213] text-[#D4AF37]">
+                        Bloqueio Manual
+                      </span>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={time}
+                    className="rounded-xl border border-stone-800/70 bg-[#1c191a]/30 px-4 py-2.5 flex items-center justify-between"
+                  >
+                    <span className="font-serif text-sm text-[#D4AF37]/80">{time}</span>
+                    <span className="text-[11px] text-emerald-300/75">
+                      {selectedDayOpen ? 'Livre' : 'Bloqueado (Fim de semana)'}
                     </span>
                   </div>
+                );
+              })}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 text-xs">
-                    <p className="text-[#FAF7F5] font-medium">{agendamento.clienteNome}</p>
-                    <p className="text-[#D5D0CC]">{agendamento.clienteTelefone || 'Sem telefone'}</p>
-                    <p className="text-[#C08478]">{agendamento.servico}</p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {agendamento.clienteTelefone && (
-                      <a
-                        href={`https://wa.me/${agendamento.clienteTelefone}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#D4AF37] to-[#C08478] text-[#141213] text-xs font-semibold"
-                      >
-                        <MessageCircle className="w-3.5 h-3.5" /> WhatsApp
-                      </a>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditing({
-                          id: agendamento.id,
-                          nome: agendamento.clienteNome,
-                          telefone: agendamento.clienteTelefone,
-                          servico: agendamento.servico,
-                        })
-                      }
-                      className="min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#D4AF37]/35 text-xs text-[#D4AF37] hover:bg-[#D4AF37]/10"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" /> Editar
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyId === agendamento.id}
-                      onClick={() => handleCancelAppointment(agendamento)}
-                      className="min-h-[38px] px-3 inline-flex items-center gap-1.5 rounded-lg border border-red-400/30 text-xs text-red-300 hover:bg-red-500/10 disabled:opacity-50"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" /> Cancelar
-                    </button>
-                  </div>
+              {/* Cancelados do dia (histórico discreto) */}
+              {selectedDayEntries.cancelled.length > 0 && (
+                <div className="pt-3 border-t border-stone-800/80 space-y-1.5">
+                  <p className="text-[11px] uppercase tracking-wider text-red-300/70">
+                    Cancelados neste dia ({selectedDayEntries.cancelled.length})
+                  </p>
+                  {selectedDayEntries.cancelled.map((ag) => (
+                    <div key={ag.id} className="text-xs text-[#D5D0CC]/60 flex items-center justify-between">
+                      <span>
+                        {hm(ag.inicio)} • {ag.clienteNome} — {ag.servico}
+                      </span>
+                      <span className="text-red-300/70">Cancelado</span>
+                    </div>
+                  ))}
                 </div>
-              );
-            }
-
-            if (bloqueio) {
-              return (
-                <div
-                  key={time}
-                  className="rounded-xl border border-[#272425] bg-[#141213]/80 px-3.5 py-2.5 flex items-center justify-between gap-2"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="font-serif text-sm text-[#D4AF37] shrink-0">{time}</span>
-                    <span className="text-xs text-[#D5D0CC] truncate">{bloqueio.titulo}</span>
-                  </div>
-                  <span className="shrink-0 text-[11px] px-2.5 py-0.5 rounded-full border border-[#D4AF37]/30 bg-[#1c191a] text-[#D4AF37]">
-                    Bloqueio Manual
-                  </span>
-                </div>
-              );
-            }
-
-            return (
-              <div
-                key={time}
-                className="rounded-xl border border-[#272425]/60 bg-[#141213]/40 px-3.5 py-2 flex items-center justify-between"
-              >
-                <span className="font-serif text-sm text-[#D4AF37]/80">{time}</span>
-                <span className="text-[11px] text-emerald-300/75">
-                  {selectedDayOpen ? 'Livre' : 'Bloqueado (Fim de semana)'}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Cancelados do dia (histórico discreto) */}
-        {selectedDayEntries.cancelled.length > 0 && (
-          <div className="pt-2 border-t border-[#272425] space-y-1.5">
-            <p className="text-[11px] uppercase tracking-wider text-red-300/70">
-              Cancelados neste dia ({selectedDayEntries.cancelled.length})
-            </p>
-            {selectedDayEntries.cancelled.map((ag) => (
-              <div key={ag.id} className="text-xs text-[#D5D0CC]/60 flex items-center justify-between">
-                <span>
-                  {hm(ag.inicio)} • {ag.clienteNome} — {ag.servico}
-                </span>
-                <span className="text-red-300/70">Cancelado</span>
-              </div>
-            ))}
+              )}
+            </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </section>
   );
 };

@@ -10,7 +10,7 @@ import { z } from 'zod';
 import {
   cancelAppointmentEvent,
   createAppointmentEvent,
-  findNextAvailableDaySlots,
+  findNextOpenDaysList,
   getAvailableSlots,
   rescheduleAppointmentEvent,
   updateAppointmentEvent,
@@ -497,7 +497,9 @@ ${ctx.anchor.tableText}
 
 FLUXO DE ATENDIMENTO E GESTÃO:
 1. Sem nome: pergunte nome e procedimento. Dúvidas: responda com o catálogo.
-2. Dia + serviço: chame "consultarDisponibilidade" e ofereça 2-3 horários livres reais. Se não houver vaga ou o dia estiver fechado, oferte imediatamente os horários sugeridos (do mesmo dia ou do próximo dia disponível).
+2. Dia + serviço: chame "consultarDisponibilidade" e ofereça 2-3 horários livres reais.
+   - Se retornar "motivo: FIM_DE_SEMANA_BLOQUEADO": responda de forma calorosa, acolhedora e humanizada explicando que no dia "dataFormatada" ("diaSemana") o estúdio estará fechado/sem agenda aberta no momento, e já oferte gentilmente os próximos horários livres de "proximosDiasLivres" (ex.: sexta-feira ou segunda-feira).
+   - Se retornar "motivo: SEM_HORARIOS_LIVRES": informe com carinho e oferte logo os horários de "proximosDiasLivres".
 3. Agendar: com Nome, Telefone (use ${ctx.userPhone} se não informar outro), Serviço e Data/Hora confirmados, chame "criarAgendamento". Se retornar HORARIO_OCUPADO, diga que o horário não está livre e ofereça as "sugestoes" retornadas.
 4. Corrigir dados / Reagendar / Cancelar:
    - Use "consultarAgendamentosCliente" para localizar o agendamento pelo Telefone e/ou Nome.
@@ -571,30 +573,43 @@ export async function processConciergeMessage(params: {
           return { sucesso: false, motivo: 'ERRO_AGENDA', mensagem: avail.message || 'Erro ao consultar agenda.' };
         }
 
+        if (avail.blockedDay) {
+          const proximos = await findNextOpenDaysList(dateYmd, duration, 2);
+          return {
+            disponivel: false,
+            motivo: 'FIM_DE_SEMANA_BLOQUEADO',
+            dataFormatada: avail.data,
+            diaSemana: avail.diaSemana,
+            proximosDiasLivres: proximos.map((p) => ({
+              dataFormatada: p.data,
+              diaSemana: p.diaSemana,
+              horariosLivres: p.horarios,
+            })),
+          };
+        }
+
         const horariosLivres = avail.slots.slice(0, 12).map((s) => s.formattedTime);
         if (horariosLivres.length === 0) {
-          const proximo = await findNextAvailableDaySlots(dateYmd, duration);
+          const proximos = await findNextOpenDaysList(dateYmd, duration, 2);
           return {
-            sucesso: true,
-            data: avail.data,
+            disponivel: false,
+            motivo: 'SEM_HORARIOS_LIVRES',
+            dataFormatada: avail.data,
             diaSemana: avail.diaSemana,
             horarioFuncionamento: avail.horarioFuncionamento,
-            bloqueado: Boolean(avail.blockedDay),
-            motivo: avail.message || 'Sem horários livres nesta data.',
             horariosLivres: [],
-            proximoDiaDisponivel: proximo
-              ? {
-                  data: proximo.data,
-                  diaSemana: proximo.diaSemana,
-                  horariosLivres: proximo.horarios,
-                }
-              : null,
+            proximosDiasLivres: proximos.map((p) => ({
+              dataFormatada: p.data,
+              diaSemana: p.diaSemana,
+              horariosLivres: p.horarios,
+            })),
           };
         }
 
         return {
-          sucesso: true,
+          disponivel: true,
           data: avail.data,
+          dataFormatada: avail.data,
           diaSemana: avail.diaSemana,
           horarioFuncionamento: avail.horarioFuncionamento,
           servico: service?.nome ?? null,
