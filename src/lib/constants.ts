@@ -106,8 +106,10 @@ export const STUDIO_CONFIG = {
   googleReviewUrl: "https://g.page/r/CbJ40kF5vfthEBM/review",
   whatsappNumber: process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || "555584696444",
   scheduleHours: {
-    start: 8, // 08:00
+    start: 8, // 08:30 padrão (configurável no painel /admin)
+    startMinute: 30,
     end: 19,  // 19:00
+    endMinute: 0,
   },
   slotIntervalMinutes: 30,
   minAdvanceHoursSameDayWeekend: 24, // Bloqueio no mesmo dia para sábados e domingos

@@ -5,6 +5,7 @@ import { transcribeAudioWithWhisper } from '@/lib/whisper';
 import { processConciergeMessage } from '@/lib/concierge-agent';
 import { verifyEvolutionWebhook } from '@/lib/request-auth';
 import { claimMessageIdInSession, withDorothySessionLock } from '@/lib/dorothy-queue';
+import { buildTemporalAnchor } from '@/lib/date-anchor';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -157,12 +158,16 @@ export async function POST(req: NextRequest) {
       const historyList = rawHistory.map(({ role, content }) => ({ role, content }));
       const clientPushName = typeof data.pushName === 'string' ? data.pushName.trim() : undefined;
 
-      // 5. Acionamento da Dorothy (gemini-3.8-flash direto 25s -> fallback Groq llama-3.3-70b-versatile 15s)
+      // Âncora temporal exata em America/Sao_Paulo (data/hora atual + próximos 21 dias)
+      const temporalAnchor = buildTemporalAnchor();
+
+      // 5. Acionamento da Dorothy (gemini-3.8-flash direto 25s -> fallback Groq com filtro estrito)
       const replyText = await processConciergeMessage({
         userPhone,
         userName: clientPushName,
         userMessage: userText,
         conversationHistory: historyList,
+        temporalAnchor,
       });
 
       // 6. Atualização do histórico preservando contexto_atual (processed_message_ids)

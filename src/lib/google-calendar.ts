@@ -1,8 +1,10 @@
 import { google, calendar_v3 } from 'googleapis';
+import { addMinutes, format, isAfter, isBefore } from 'date-fns';
+import { fromZonedTime, toZonedTime } from 'date-fns-tz';
 import { getSupabaseServerClient } from './supabase';
 import { STUDIO_CONFIG } from './constants';
-import { isWeekend, isSameDay, parseISO, addMinutes, setHours, setMinutes, isBefore, isAfter, format } from 'date-fns';
-import { toZonedTime, fromZonedTime } from 'date-fns-tz';
+import { describeStudioYmd, getStudioDateParts } from './date-anchor';
+import { getStudioScheduleConfig, type StudioScheduleConfig } from './studio-config';
 
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 
@@ -17,7 +19,6 @@ function getCalendarClient(): calendar_v3.Calendar {
     throw new Error('Credenciais da Service Account do Google Calendar não configuradas.');
   }
 
-  // Corrige quebras de linha em formato escapado do .env
   privateKey = privateKey.replace(/\\n/g, '\n');
 
   const auth = new google.auth.JWT({
@@ -30,128 +31,324 @@ function getCalendarClient(): calendar_v3.Calendar {
 }
 
 export interface TimeSlot {
-  start: string; // ISO String (ex: 2026-11-27T09:00:00-03:00)
+  start: string;
   end: string;
   formattedTime: string; // ex: "09:00"
 }
 
+export interface AvailabilityResult {
+  success: boolean;
+  slots: TimeSlot[];
+  data: string; // DD/MM/YYYY
+  dataIso: string; // YYYY-MM-DD
+  diaSemana: string; // ex: "Segunda-feira"
+  horarioFuncionamento: string;
+  blockedDay?: boolean;
+  reason?: string;
+  message?: string;
+}
+
+export interface SuggestedDaySlots {
+  data: string; // DD/MM/YYYY
+  dataIso: string; // YYYY-MM-DD
+  diaSemana: string;
+  horarios: string[];
+}
+
+function parseHm(hm: string, fallbackH: number, fallbackM: number): { h: number; m: number } {
+  const match = hm.match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return { h: fallbackH, m: fallbackM };
+  return { h: Number(match[1]), m: Number(match[2]) };
+}
+
+function isWeekendBlockedForDay(dayOfWeek: number, cfg: StudioScheduleConfig): string | null {
+  if (dayOfWeek === 6 && !cfg.liberarSabado) {
+    return 'Aos sábados o estúdio está fechado no momento.';
+  }
+  if (dayOfWeek === 0 && !cfg.liberarDomingo) {
+    return 'Aos domingos o estúdio está fechado no momento.';
+  }
+  return null;
+}
+
 /**
- * Consulta horários disponíveis considerando:
- * 1. Regra de final de semana (sáb/dom não permite agendamento no mesmo dia)
- * 2. Bloqueios e compromissos existentes no Google Calendar (SEM expor motivos pessoais)
- * 3. Horário comercial oficial do MA Studio Beauty (08:00 às 19:00)
+ * Busca todos os intervalos ocupados de um dia combinando:
+ * 1. Google Calendar (timeMin 00:00 -03:00 até timeMax 23:59 -03:00, singleEvents: true)
+ * 2. Supabase `agendamentos` ativos (status !== 'cancelado')
+ */
+async function fetchUnifiedBusyIntervals(params: {
+  targetDateStr: string;
+  excludeAgendamentoId?: string;
+  excludeEventId?: string | null;
+}): Promise<{ start: Date; end: Date }[]> {
+  const calendarId = process.env.GOOGLE_CALENDAR_ID;
+  if (!calendarId) {
+    throw new Error('ID da Agenda (GOOGLE_CALENDAR_ID) não configurado.');
+  }
+
+  const calendar = getCalendarClient();
+  const supabase = getSupabaseServerClient();
+
+  const day00Iso = fromZonedTime(`${params.targetDateStr}T00:00:00`, TIMEZONE).toISOString();
+  const day2359Iso = fromZonedTime(`${params.targetDateStr}T23:59:59.999`, TIMEZONE).toISOString();
+
+  let sbQuery = supabase
+    .from('agendamentos')
+    .select('id, data_hora_inicio, data_hora_fim, status')
+    .neq('status', 'cancelado')
+    .lt('data_hora_inicio', day2359Iso)
+    .gt('data_hora_fim', day00Iso);
+
+  if (params.excludeAgendamentoId) {
+    sbQuery = sbQuery.neq('id', params.excludeAgendamentoId);
+  }
+
+  const [eventsResponse, sbResult] = await Promise.all([
+    calendar.events.list({
+      calendarId,
+      timeMin: day00Iso,
+      timeMax: day2359Iso,
+      singleEvents: true,
+      orderBy: 'startTime',
+    }),
+    sbQuery,
+  ]);
+
+  if (sbResult.error) {
+    throw new Error(`Erro ao consultar agendamentos no Supabase: ${sbResult.error.message}`);
+  }
+
+  const busyIntervals: { start: Date; end: Date }[] = [];
+
+  for (const event of eventsResponse.data.items || []) {
+    if (params.excludeEventId && event.id === params.excludeEventId) continue;
+    if (event.status === 'cancelled') continue;
+
+    if (event.start?.dateTime && event.end?.dateTime) {
+      busyIntervals.push({
+        start: new Date(event.start.dateTime),
+        end: new Date(event.end.dateTime),
+      });
+    } else if (event.start?.date && event.end?.date && event.transparency !== 'transparent') {
+      busyIntervals.push({
+        start: fromZonedTime(`${event.start.date}T00:00:00`, TIMEZONE),
+        end: fromZonedTime(`${event.end.date}T00:00:00`, TIMEZONE),
+      });
+    }
+  }
+
+  for (const row of sbResult.data || []) {
+    busyIntervals.push({
+      start: new Date(row.data_hora_inicio as string),
+      end: new Date(row.data_hora_fim as string),
+    });
+  }
+
+  return busyIntervals;
+}
+
+/**
+ * Consulta horários livres reais unificando Google Calendar + Supabase + regras de fim de semana.
  */
 export async function getAvailableSlots(
   targetDateStr: string, // YYYY-MM-DD
-  durationMinutes: number = 60
-): Promise<{ success: boolean; slots: TimeSlot[]; message?: string }> {
+  durationMinutes: number = 60,
+  options?: { excludeAgendamentoId?: string; excludeEventId?: string | null }
+): Promise<AvailabilityResult> {
+  const { brDate, diaSemana, dayOfWeek } = describeStudioYmd(targetDateStr, TIMEZONE);
   try {
     const calendarId = process.env.GOOGLE_CALENDAR_ID;
     if (!calendarId) {
-      return { success: false, slots: [], message: 'ID da Agenda não configurado.' };
-    }
-
-    const calendar = getCalendarClient();
-    const nowUtc = new Date();
-    const nowInStudio = toZonedTime(nowUtc, TIMEZONE);
-
-    // Início e fim do dia no fuso do estúdio
-    const [year, month, day] = targetDateStr.split('-').map(Number);
-    const dayStartStudio = new Date(year, month - 1, day, STUDIO_CONFIG.scheduleHours.start, 0, 0);
-    const dayEndStudio = new Date(year, month - 1, day, STUDIO_CONFIG.scheduleHours.end, 0, 0);
-
-    // REQ-06: Regra de fim de semana - bloqueia agendamento no mesmo dia em sábado ou domingo
-    const isTargetWeekend = isWeekend(dayStartStudio);
-    const isToday = isSameDay(dayStartStudio, nowInStudio);
-
-    if (isTargetWeekend && isToday) {
       return {
-        success: true,
+        success: false,
         slots: [],
-        message: 'Para finais de semana (sábados e domingos), agendamentos devem ser realizados com antecedência prévia.',
+        data: brDate,
+        dataIso: targetDateStr,
+        diaSemana,
+        horarioFuncionamento: '08:30 às 19:00',
+        message: 'ID da Agenda não configurado.',
       };
     }
 
-    // Converte limites do dia para UTC para a chamada da Google Calendar API
-    const timeMin = fromZonedTime(dayStartStudio, TIMEZONE).toISOString();
-    const timeMax = fromZonedTime(dayEndStudio, TIMEZONE).toISOString();
+    const studioConfig = await getStudioScheduleConfig();
+    const horarioFuncionamento = `${studioConfig.horarioInicio} às ${studioConfig.horarioFim}`;
+    const weekendBlockMsg = isWeekendBlockedForDay(dayOfWeek, studioConfig);
 
-    // Busca eventos existentes no Google Calendar
-    const eventsResponse = await calendar.events.list({
-      calendarId,
-      timeMin,
-      timeMax,
-      singleEvents: true,
-      orderBy: 'startTime',
+    if (weekendBlockMsg) {
+      return {
+        success: true,
+        slots: [],
+        data: brDate,
+        dataIso: targetDateStr,
+        diaSemana,
+        horarioFuncionamento: 'Fechado',
+        blockedDay: true,
+        reason: 'WEEKEND_BLOCKED',
+        message: weekendBlockMsg,
+      };
+    }
+
+    const busyIntervals = await fetchUnifiedBusyIntervals({
+      targetDateStr,
+      excludeAgendamentoId: options?.excludeAgendamentoId,
+      excludeEventId: options?.excludeEventId,
     });
 
-    const busyIntervals: { start: Date; end: Date }[] = [];
+    const startHm = parseHm(studioConfig.horarioInicio, 8, 30);
+    const endHm = parseHm(studioConfig.horarioFim, 19, 0);
+    const stepMinutes = studioConfig.intervaloMinutos || 30;
 
-    // Mapeia eventos ocupados sem expor os títulos/motivos da cliente
-    (eventsResponse.data.items || []).forEach((event) => {
-      if (event.start?.dateTime && event.end?.dateTime) {
-        busyIntervals.push({
-          start: new Date(event.start.dateTime),
-          end: new Date(event.end.dateTime),
-        });
-      }
-    });
+    const workStartUtc = fromZonedTime(
+      `${targetDateStr}T${String(startHm.h).padStart(2, '0')}:${String(startHm.m).padStart(2, '0')}:00`,
+      TIMEZONE
+    );
+    const workEndUtc = fromZonedTime(
+      `${targetDateStr}T${String(endHm.h).padStart(2, '0')}:${String(endHm.m).padStart(2, '0')}:00`,
+      TIMEZONE
+    );
 
-    // Gera slots candidatos de 30 em 30 minutos
+    const nowUtc = new Date();
     const slots: TimeSlot[] = [];
-    let currentSlotStart = new Date(dayStartStudio);
+    let cursorUtc = new Date(workStartUtc);
 
     while (true) {
-      const currentSlotEnd = addMinutes(currentSlotStart, durationMinutes);
+      const candidateEndUtc = addMinutes(cursorUtc, durationMinutes);
+      if (isAfter(candidateEndUtc, workEndUtc)) break;
 
-      // Não pode ultrapassar o horário de encerramento do salão
-      if (isAfter(currentSlotEnd, dayEndStudio)) {
-        break;
+      if (!isBefore(cursorUtc, nowUtc)) {
+        const hasConflict = busyIntervals.some(
+          (busy) => isBefore(cursorUtc, busy.end) && isAfter(candidateEndUtc, busy.start)
+        );
+        if (!hasConflict) {
+          const studioParts = getStudioDateParts(cursorUtc, TIMEZONE);
+          slots.push({
+            start: cursorUtc.toISOString(),
+            end: candidateEndUtc.toISOString(),
+            formattedTime: studioParts.timeHm,
+          });
+        }
       }
 
-      // Converte o slot candidate para comparação em data global/fuso
-      const slotStartUtc = fromZonedTime(currentSlotStart, TIMEZONE);
-      const slotEndUtc = fromZonedTime(currentSlotEnd, TIMEZONE);
-
-      // Se for para hoje, o horário não pode ser no passado
-      if (isBefore(slotStartUtc, nowUtc)) {
-        currentSlotStart = addMinutes(currentSlotStart, STUDIO_CONFIG.slotIntervalMinutes);
-        continue;
-      }
-
-      // Verifica se há colisão com qualquer intervalo ocupado
-      const hasConflict = busyIntervals.some((busy) => {
-        // Colisão se: slotStart < busyEnd E slotEnd > busyStart
-        return isBefore(slotStartUtc, busy.end) && isAfter(slotEndUtc, busy.start);
-      });
-
-      if (!hasConflict) {
-        slots.push({
-          start: slotStartUtc.toISOString(),
-          end: slotEndUtc.toISOString(),
-          formattedTime: format(currentSlotStart, 'HH:mm'),
-        });
-      }
-
-      currentSlotStart = addMinutes(currentSlotStart, STUDIO_CONFIG.slotIntervalMinutes);
+      cursorUtc = addMinutes(cursorUtc, stepMinutes);
     }
 
     return {
       success: true,
       slots,
+      data: brDate,
+      dataIso: targetDateStr,
+      diaSemana,
+      horarioFuncionamento,
+      blockedDay: false,
     };
-  } catch (error: any) {
-    console.error('Erro ao buscar horários disponíveis no Google Calendar:', error);
+  } catch (error: unknown) {
+    const errMsg = error instanceof Error ? error.message : 'Falha ao consultar disponibilidade na agenda.';
+    console.error('[GOOGLE CALENDAR] Erro em getAvailableSlots:', error);
     return {
       success: false,
       slots: [],
-      message: error?.message || 'Falha ao consultar disponibilidade na agenda.',
+      data: brDate,
+      dataIso: targetDateStr,
+      diaSemana,
+      horarioFuncionamento: '08:30 às 19:00',
+      message: errMsg,
     };
   }
 }
 
 /**
- * Cria agendamento sincronizado no Google Calendar e persiste no Supabase
+ * Busca o próximo dia útil/aberto com horários disponíveis a partir de `fromDateStr`.
+ */
+export async function findNextAvailableDaySlots(
+  fromDateStr: string,
+  durationMinutes: number = 60,
+  maxDaysAhead: number = 14
+): Promise<SuggestedDaySlots | null> {
+  const baseNoonUtc = new Date(`${fromDateStr}T15:00:00.000Z`);
+  for (let offset = 1; offset <= maxDaysAhead; offset++) {
+    const nextDate = new Date(baseNoonUtc.getTime() + offset * 24 * 60 * 60 * 1000);
+    const nextIso = getStudioDateParts(nextDate, TIMEZONE).isoDate;
+    const avail = await getAvailableSlots(nextIso, durationMinutes);
+    if (avail.success && !avail.blockedDay && avail.slots.length > 0) {
+      return {
+        data: avail.data,
+        dataIso: avail.dataIso,
+        diaSemana: avail.diaSemana,
+        horarios: avail.slots.slice(0, 4).map((s) => s.formattedTime),
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Trava Dupla: revalida em tempo real antes de gravar/alterar no Google Calendar + Supabase.
+ */
+async function validateSlotBeforeWrite(params: {
+  startDateTime: Date;
+  durationMinutes: number;
+  excludeAgendamentoId?: string;
+  excludeEventId?: string | null;
+}): Promise<
+  | { ok: true }
+  | { ok: false; motivo: 'HORARIO_OCUPADO' | 'DIA_FECHADO' | 'FORA_EXPEDIENTE'; error: string; sugestoes: SuggestedDaySlots | null }
+> {
+  const startParts = getStudioDateParts(params.startDateTime, TIMEZONE);
+  const avail = await getAvailableSlots(startParts.isoDate, params.durationMinutes, {
+    excludeAgendamentoId: params.excludeAgendamentoId,
+    excludeEventId: params.excludeEventId,
+  });
+
+  if (!avail.success) {
+    throw new Error(avail.message || 'Falha ao revalidar agenda.');
+  }
+
+  if (avail.blockedDay) {
+    const nextDay = await findNextAvailableDaySlots(startParts.isoDate, params.durationMinutes);
+    return {
+      ok: false,
+      motivo: 'DIA_FECHADO',
+      error: avail.message || 'Este dia está fechado no momento.',
+      sugestoes: nextDay,
+    };
+  }
+
+  const slotFree = avail.slots.some((s) => new Date(s.start).getTime() === params.startDateTime.getTime());
+  if (!slotFree) {
+    // Tenta também checar se o intervalo específico colide com alguma janela fora da grade de 30m
+    const busyIntervals = await fetchUnifiedBusyIntervals({
+      targetDateStr: startParts.isoDate,
+      excludeAgendamentoId: params.excludeAgendamentoId,
+      excludeEventId: params.excludeEventId,
+    });
+    const endDateTime = addMinutes(params.startDateTime, params.durationMinutes);
+    const hasCollision = busyIntervals.some(
+      (b) => isBefore(params.startDateTime, b.end) && isAfter(endDateTime, b.start)
+    );
+
+    const sameDaySugestoes: SuggestedDaySlots | null =
+      avail.slots.length > 0
+        ? {
+            data: avail.data,
+            dataIso: avail.dataIso,
+            diaSemana: avail.diaSemana,
+            horarios: avail.slots.slice(0, 4).map((s) => s.formattedTime),
+          }
+        : await findNextAvailableDaySlots(startParts.isoDate, params.durationMinutes);
+
+    return {
+      ok: false,
+      motivo: hasCollision || avail.slots.length > 0 ? 'HORARIO_OCUPADO' : 'FORA_EXPEDIENTE',
+      error: 'Esse horário não está disponível na agenda.',
+      sugestoes: sameDaySugestoes,
+    };
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Cria agendamento sincronizado no Google Calendar e persiste no Supabase (com Trava Dupla).
  */
 export async function createAppointmentEvent(params: {
   clienteNome: string;
@@ -160,7 +357,14 @@ export async function createAppointmentEvent(params: {
   dataHoraInicioIso: string;
   duracaoMinutos: number;
   observacoes?: string;
-}): Promise<{ success: boolean; eventId?: string; agendamentoId?: string; error?: string }> {
+}): Promise<{
+  success: boolean;
+  motivo?: 'HORARIO_OCUPADO' | 'DIA_FECHADO' | 'FORA_EXPEDIENTE' | 'ERRO_VALIDACAO' | 'ERRO_INTERNO';
+  sugestoes?: SuggestedDaySlots | null;
+  eventId?: string;
+  agendamentoId?: string;
+  error?: string;
+}> {
   try {
     const calendar = getCalendarClient();
     const calendarId = process.env.GOOGLE_CALENDAR_ID;
@@ -168,10 +372,9 @@ export async function createAppointmentEvent(params: {
 
     const startDateTime = new Date(params.dataHoraInicioIso);
     if (Number.isNaN(startDateTime.getTime())) {
-      throw new Error('Data/hora de início inválida.');
+      return { success: false, motivo: 'ERRO_VALIDACAO', error: 'Data/hora de início inválida.' };
     }
 
-    // 1. Localizar o serviço no banco (correspondência exata ou única — nunca "o primeiro que contém o texto")
     const { data: listaServicos } = await supabase
       .from('servicos')
       .select('id, nome, slug, duracao_minutos');
@@ -189,45 +392,49 @@ export async function createAppointmentEvent(params: {
       if (parciais.length === 1) servico = parciais[0];
     }
     if (!servico) {
-      throw new Error(
-        `Serviço "${params.servicoNome}" não identificado com exatidão. Peça à cliente para escolher um dos 6 serviços do catálogo.`
-      );
+      return {
+        success: false,
+        motivo: 'ERRO_VALIDACAO',
+        error: `Serviço "${params.servicoNome}" não identificado com exatidão.`,
+      };
     }
 
-    // A duração vem do BANCO (e não do que a IA enviou), para não bloquear tempo errado na agenda.
     const duracaoMinutos = servico.duracao_minutos;
     const endDateTime = addMinutes(startDateTime, duracaoMinutos);
 
-    // 2. Revalidar o horário NO SERVIDOR: expediente, passado, fim de semana no mesmo dia e conflitos.
-    //    Antes essas regras só existiam no prompt da IA e podiam ser ignoradas.
-    const dataLocal = format(toZonedTime(startDateTime, TIMEZONE), 'yyyy-MM-dd');
-    const disponibilidade = await getAvailableSlots(dataLocal, duracaoMinutos);
-    if (!disponibilidade.success) {
-      throw new Error(disponibilidade.message || 'Não foi possível validar a disponibilidade da agenda.');
-    }
-    const horarioLivre = disponibilidade.slots.some(
-      (slot) => new Date(slot.start).getTime() === startDateTime.getTime()
-    );
-    if (!horarioLivre) {
-      throw new Error('Esse horário não está mais disponível. Consulte os horários livres novamente e ofereça outra opção.');
+    // TRAVA DUPLA: revalida em tempo real Google Calendar + Supabase + fim de semana antes de gravar
+    const check = await validateSlotBeforeWrite({
+      startDateTime,
+      durationMinutes: duracaoMinutos,
+    });
+    if (!check.ok) {
+      return {
+        success: false,
+        motivo: check.motivo,
+        error: check.error,
+        sugestoes: check.sugestoes,
+      };
     }
 
-    // 3. Obter ou cadastrar cliente no Supabase
+    // Obter ou cadastrar cliente no Supabase
     let clienteId: string;
     const { data: clienteExistente } = await supabase
       .from('clientes')
-      .select('id')
+      .select('id, nome')
       .eq('telefone', params.clienteTelefone)
       .maybeSingle();
 
     if (clienteExistente) {
       clienteId = clienteExistente.id;
+      if (params.clienteNome && params.clienteNome.trim().length >= 2 && clienteExistente.nome !== params.clienteNome.trim()) {
+        await supabase.from('clientes').update({ nome: params.clienteNome.trim() }).eq('id', clienteId);
+      }
     } else {
       const { data: novoCliente, error: errCliente } = await supabase
         .from('clientes')
         .insert({
           telefone: params.clienteTelefone,
-          nome: params.clienteNome,
+          nome: params.clienteNome.trim(),
         })
         .select('id')
         .single();
@@ -238,43 +445,35 @@ export async function createAppointmentEvent(params: {
       clienteId = novoCliente.id;
     }
 
-    const servicoId = servico.id;
-
-    // 4. Criar evento no Google Calendar
     const eventDescription = [
-      `Procedimento: ${params.servicoNome}`,
-      `Cliente: ${params.clienteNome}`,
+      `Procedimento: ${servico.nome}`,
+      `Cliente: ${params.clienteNome.trim()}`,
       `Telefone/WhatsApp: ${params.clienteTelefone}`,
       `Local: ${STUDIO_CONFIG.name} (${STUDIO_CONFIG.city}/RS)`,
       params.observacoes ? `Observações: ${params.observacoes}` : '',
-      `Agendado via: Concierge IA (Marks AI)`,
-    ].filter(Boolean).join('\n');
+      `Agendado via: Dorothy IA (Marks AI)`,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const calendarResponse = await calendar.events.insert({
       calendarId,
       requestBody: {
-        summary: `MA Studio: ${params.servicoNome} - ${params.clienteNome}`,
+        summary: `MA Studio: ${servico.nome} - ${params.clienteNome.trim()}`,
         description: eventDescription,
         location: `${STUDIO_CONFIG.name}, ${STUDIO_CONFIG.address}`,
-        start: {
-          dateTime: startDateTime.toISOString(),
-          timeZone: TIMEZONE,
-        },
-        end: {
-          dateTime: endDateTime.toISOString(),
-          timeZone: TIMEZONE,
-        },
+        start: { dateTime: startDateTime.toISOString(), timeZone: TIMEZONE },
+        end: { dateTime: endDateTime.toISOString(), timeZone: TIMEZONE },
       },
     });
 
     const googleEventId = calendarResponse.data.id || null;
 
-    // 5. Salvar agendamento no Supabase
     const { data: agendamento, error: errAgendamento } = await supabase
       .from('agendamentos')
       .insert({
         cliente_id: clienteId,
-        servico_id: servicoId,
+        servico_id: servico.id,
         google_event_id: googleEventId,
         data_hora_inicio: startDateTime.toISOString(),
         data_hora_fim: endDateTime.toISOString(),
@@ -285,7 +484,6 @@ export async function createAppointmentEvent(params: {
       .single();
 
     if (errAgendamento || !agendamento) {
-      // Desfaz o evento criado na agenda para não deixar horário "fantasma" bloqueado.
       if (googleEventId && calendarId) {
         try {
           await calendar.events.delete({ calendarId, eventId: googleEventId });
@@ -293,6 +491,18 @@ export async function createAppointmentEvent(params: {
           console.error('Falha ao desfazer evento do Google Calendar após erro no banco:', rollbackErr);
         }
       }
+
+      // Concorrência detectada pela constraint GIST (Migration 002)
+      if (errAgendamento?.code === '23P01' || /exclusion|agendamentos_sem_sobreposicao/i.test(errAgendamento?.message || '')) {
+        const fallbackCheck = await validateSlotBeforeWrite({ startDateTime, durationMinutes: duracaoMinutos });
+        return {
+          success: false,
+          motivo: 'HORARIO_OCUPADO',
+          error: 'Esse horário acabou de ser ocupado.',
+          sugestoes: !fallbackCheck.ok ? fallbackCheck.sugestoes : null,
+        };
+      }
+
       throw new Error(`Erro ao salvar agendamento no banco: ${errAgendamento?.message}`);
     }
 
@@ -301,23 +511,197 @@ export async function createAppointmentEvent(params: {
       eventId: googleEventId || undefined,
       agendamentoId: agendamento.id,
     };
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Erro em createAppointmentEvent:', error);
     return {
       success: false,
-      error: error?.message || 'Falha ao agendar compromisso.',
+      motivo: 'ERRO_INTERNO',
+      error: error instanceof Error ? error.message : 'Falha ao agendar compromisso.',
     };
   }
 }
 
 /**
- * Reagenda compromisso no Google Calendar e atualiza Supabase
+ * Edita Nome, Telefone ou Serviço de um agendamento existente no Supabase e no Google Calendar.
+ */
+export async function updateAppointmentEvent(params: {
+  agendamentoId: string;
+  novoNomeCliente?: string;
+  novoTelefone?: string;
+  novoServicoNome?: string;
+}): Promise<{
+  success: boolean;
+  motivo?: 'HORARIO_OCUPADO' | 'ERRO_VALIDACAO' | 'ERRO_INTERNO';
+  sugestoes?: SuggestedDaySlots | null;
+  clienteNome?: string;
+  clienteTelefone?: string;
+  servicoNome?: string;
+  error?: string;
+}> {
+  try {
+    const supabase = getSupabaseServerClient();
+    const calendar = getCalendarClient();
+    const calendarId = process.env.GOOGLE_CALENDAR_ID;
+
+    const { data: ag, error: fetchErr } = await supabase
+      .from('agendamentos')
+      .select(
+        'id, cliente_id, servico_id, google_event_id, data_hora_inicio, data_hora_fim, observacoes, clientes(id, nome, telefone), servicos(id, nome, duracao_minutos)'
+      )
+      .eq('id', params.agendamentoId)
+      .single();
+
+    if (fetchErr || !ag) {
+      return { success: false, motivo: 'ERRO_VALIDACAO', error: 'Agendamento não encontrado.' };
+    }
+
+    const clienteRel = Array.isArray(ag.clientes) ? ag.clientes[0] : ag.clientes;
+    const servicoRel = Array.isArray(ag.servicos) ? ag.servicos[0] : ag.servicos;
+
+    const finalNome = params.novoNomeCliente?.trim() || (clienteRel?.nome as string) || 'Cliente';
+    const cleanPhone = params.novoTelefone ? params.novoTelefone.replace(/\D/g, '') : '';
+    const finalTelefone = cleanPhone.length >= 8 ? cleanPhone : (clienteRel?.telefone as string);
+
+    let finalServicoId = ag.servico_id as string;
+    let finalServicoNome = (servicoRel?.nome as string) || 'Procedimento';
+    let finalDuracao = Number(servicoRel?.duracao_minutos) || 60;
+
+    if (params.novoServicoNome?.trim()) {
+      const { data: listaServicos } = await supabase
+        .from('servicos')
+        .select('id, nome, slug, duracao_minutos');
+      const normalizar = (t: string) =>
+        t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+      const desejado = normalizar(params.novoServicoNome);
+      const servicos = listaServicos || [];
+      let match = servicos.find((sv) => normalizar(sv.nome) === desejado || sv.slug === desejado);
+      if (!match) {
+        const parciais = servicos.filter(
+          (sv) => normalizar(sv.nome).includes(desejado) || desejado.includes(normalizar(sv.nome))
+        );
+        if (parciais.length === 1) match = parciais[0];
+      }
+      if (!match) {
+        return { success: false, motivo: 'ERRO_VALIDACAO', error: `Serviço "${params.novoServicoNome}" não encontrado.` };
+      }
+      finalServicoId = match.id;
+      finalServicoNome = match.nome;
+      finalDuracao = match.duracao_minutos;
+    }
+
+    const startDateTime = new Date(ag.data_hora_inicio as string);
+    const newEndDateTime = addMinutes(startDateTime, finalDuracao);
+
+    // Se a duração aumentou (novo serviço mais longo), revalida se não invade o próximo horário!
+    if (finalServicoId !== ag.servico_id) {
+      const check = await validateSlotBeforeWrite({
+        startDateTime,
+        durationMinutes: finalDuracao,
+        excludeAgendamentoId: ag.id,
+        excludeEventId: ag.google_event_id,
+      });
+      if (!check.ok) {
+        return {
+          success: false,
+          motivo: 'HORARIO_OCUPADO',
+          error: `O serviço ${finalServicoNome} (${finalDuracao} min) conflita com o próximo horário.`,
+          sugestoes: check.sugestoes,
+        };
+      }
+    }
+
+    // Atualiza ou vincula cliente no Supabase
+    let finalClienteId = ag.cliente_id as string;
+    if (finalTelefone !== clienteRel?.telefone) {
+      const { data: existingByPhone } = await supabase
+        .from('clientes')
+        .select('id')
+        .eq('telefone', finalTelefone)
+        .maybeSingle();
+
+      if (existingByPhone) {
+        finalClienteId = existingByPhone.id;
+        await supabase.from('clientes').update({ nome: finalNome }).eq('id', finalClienteId);
+      } else {
+        const { data: createdClient, error: cErr } = await supabase
+          .from('clientes')
+          .insert({ telefone: finalTelefone, nome: finalNome })
+          .select('id')
+          .single();
+        if (cErr || !createdClient) throw new Error(cErr?.message || 'Erro ao atualizar telefone do cliente.');
+        finalClienteId = createdClient.id;
+      }
+    } else if (finalNome !== clienteRel?.nome) {
+      await supabase.from('clientes').update({ nome: finalNome }).eq('id', finalClienteId);
+    }
+
+    // Atualiza agendamento no Supabase
+    const { error: updErr } = await supabase
+      .from('agendamentos')
+      .update({
+        cliente_id: finalClienteId,
+        servico_id: finalServicoId,
+        data_hora_fim: newEndDateTime.toISOString(),
+      })
+      .eq('id', ag.id);
+
+    if (updErr) {
+      throw new Error(updErr.message);
+    }
+
+    // Atualiza título, descrição e duração no Google Calendar
+    if (ag.google_event_id && calendarId) {
+      const eventDescription = [
+        `Procedimento: ${finalServicoNome}`,
+        `Cliente: ${finalNome}`,
+        `Telefone/WhatsApp: ${finalTelefone}`,
+        `Local: ${STUDIO_CONFIG.name} (${STUDIO_CONFIG.city}/RS)`,
+        ag.observacoes ? `Observações: ${ag.observacoes}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      await calendar.events.patch({
+        calendarId,
+        eventId: ag.google_event_id,
+        requestBody: {
+          summary: `MA Studio: ${finalServicoNome} - ${finalNome}`,
+          description: eventDescription,
+          start: { dateTime: startDateTime.toISOString(), timeZone: TIMEZONE },
+          end: { dateTime: newEndDateTime.toISOString(), timeZone: TIMEZONE },
+        },
+      });
+    }
+
+    return {
+      success: true,
+      clienteNome: finalNome,
+      clienteTelefone: finalTelefone,
+      servicoNome: finalServicoNome,
+    };
+  } catch (error: unknown) {
+    console.error('Erro em updateAppointmentEvent:', error);
+    return {
+      success: false,
+      motivo: 'ERRO_INTERNO',
+      error: error instanceof Error ? error.message : 'Falha ao atualizar dados do agendamento.',
+    };
+  }
+}
+
+/**
+ * Reagenda compromisso no Google Calendar e atualiza Supabase (revalidando disponibilidade real).
  */
 export async function rescheduleAppointmentEvent(params: {
   agendamentoId: string;
   novaDataHoraInicioIso: string;
-  duracaoMinutos: number;
-}): Promise<{ success: boolean; error?: string }> {
+  duracaoMinutos?: number;
+}): Promise<{
+  success: boolean;
+  motivo?: 'HORARIO_OCUPADO' | 'DIA_FECHADO' | 'FORA_EXPEDIENTE' | 'ERRO_VALIDACAO' | 'ERRO_INTERNO';
+  sugestoes?: SuggestedDaySlots | null;
+  error?: string;
+}> {
   try {
     const calendar = getCalendarClient();
     const calendarId = process.env.GOOGLE_CALENDAR_ID;
@@ -325,35 +709,49 @@ export async function rescheduleAppointmentEvent(params: {
 
     const { data: agendamento } = await supabase
       .from('agendamentos')
-      .select('google_event_id')
+      .select('id, google_event_id, servicos(duracao_minutos)')
       .eq('id', params.agendamentoId)
       .single();
 
     if (!agendamento) {
-      throw new Error('Agendamento não encontrado no banco.');
+      return { success: false, motivo: 'ERRO_VALIDACAO', error: 'Agendamento não encontrado no banco.' };
     }
 
+    const servicoRel = Array.isArray(agendamento.servicos) ? agendamento.servicos[0] : agendamento.servicos;
+    const duracaoReal = Number(servicoRel?.duracao_minutos) || params.duracaoMinutos || 60;
     const startDateTime = new Date(params.novaDataHoraInicioIso);
-    const endDateTime = addMinutes(startDateTime, params.duracaoMinutos);
+    if (Number.isNaN(startDateTime.getTime())) {
+      return { success: false, motivo: 'ERRO_VALIDACAO', error: 'Nova data/hora inválida.' };
+    }
+    const endDateTime = addMinutes(startDateTime, duracaoReal);
+
+    const check = await validateSlotBeforeWrite({
+      startDateTime,
+      durationMinutes: duracaoReal,
+      excludeAgendamentoId: agendamento.id,
+      excludeEventId: agendamento.google_event_id,
+    });
+    if (!check.ok) {
+      return {
+        success: false,
+        motivo: check.motivo,
+        error: check.error,
+        sugestoes: check.sugestoes,
+      };
+    }
 
     if (agendamento.google_event_id && calendarId) {
       await calendar.events.patch({
         calendarId,
         eventId: agendamento.google_event_id,
         requestBody: {
-          start: {
-            dateTime: startDateTime.toISOString(),
-            timeZone: TIMEZONE,
-          },
-          end: {
-            dateTime: endDateTime.toISOString(),
-            timeZone: TIMEZONE,
-          },
+          start: { dateTime: startDateTime.toISOString(), timeZone: TIMEZONE },
+          end: { dateTime: endDateTime.toISOString(), timeZone: TIMEZONE },
         },
       });
     }
 
-    await supabase
+    const { error: updErr } = await supabase
       .from('agendamentos')
       .update({
         data_hora_inicio: startDateTime.toISOString(),
@@ -364,15 +762,31 @@ export async function rescheduleAppointmentEvent(params: {
       })
       .eq('id', params.agendamentoId);
 
+    if (updErr) {
+      if (updErr.code === '23P01' || /exclusion|agendamentos_sem_sobreposicao/i.test(updErr.message || '')) {
+        return {
+          success: false,
+          motivo: 'HORARIO_OCUPADO',
+          error: 'O novo horário acabou de ser ocupado.',
+          sugestoes: null,
+        };
+      }
+      throw new Error(updErr.message);
+    }
+
     return { success: true };
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Erro em rescheduleAppointmentEvent:', error);
-    return { success: false, error: error?.message };
+    return {
+      success: false,
+      motivo: 'ERRO_INTERNO',
+      error: error instanceof Error ? error.message : 'Falha ao reagendar.',
+    };
   }
 }
 
 /**
- * Cancela compromisso e remove/cancela evento na agenda
+ * Cancela compromisso e remove evento na agenda
  */
 export async function cancelAppointmentEvent(params: {
   agendamentoId: string;
@@ -400,7 +814,7 @@ export async function cancelAppointmentEvent(params: {
       }
     }
 
-    await supabase
+    const { error: updErr } = await supabase
       .from('agendamentos')
       .update({
         status: 'cancelado',
@@ -408,9 +822,14 @@ export async function cancelAppointmentEvent(params: {
       })
       .eq('id', params.agendamentoId);
 
+    if (updErr) throw new Error(updErr.message);
+
     return { success: true };
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Erro em cancelAppointmentEvent:', error);
-    return { success: false, error: error?.message };
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : 'Falha ao cancelar.',
+    };
   }
 }
