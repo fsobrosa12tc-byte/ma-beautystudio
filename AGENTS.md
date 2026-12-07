@@ -3,7 +3,7 @@
 ## 1. Identidade e Arquitetura do Projeto
 - **Cliente:** MA Studio Beauty — Maria Aparecida da Silva (Manoel Viana / RS) | Instagram: `@studioma.beauty`
 - **Engenharia & Arquitetura:** Marks AI — Engenharia de Software & IA
-- **Stack Obrigatória:** Next.js (App Router), TypeScript (strict), Tailwind CSS, GSAP (`ScrollTrigger`) + HTML5 `<canvas>` (sequência WebP), Vercel AI SDK, Google Gemini (`gemini-3.8-flash-lite` com Tool Calling; fallback `gemini-3.8-flash` e Groq Cloud `llama-3.3-70b-versatile` / `llama-3.1-8b-instant`), Groq API (`whisper-large-v3`), Supabase (PostgreSQL + RLS), Vercel Cron Jobs, Evolution API e Google Calendar API (Service Account).
+- **Stack Obrigatória:** Next.js (App Router), TypeScript (strict), Tailwind CSS, GSAP (`ScrollTrigger`) + HTML5 `<canvas>` (sequência WebP), Vercel AI SDK, Google Gemini (`gemini-3.8-flash` com Tool Calling; fallback Groq Cloud `llama-3.3-70b-versatile`), Groq API (`whisper-large-v3`), Supabase (PostgreSQL + RLS), Vercel Cron Jobs, Evolution API e Google Calendar API (Service Account).
 
 ## 2. Regras Restritivas (Guardrails Inegociáveis)
 - **Zero Ferramentas Externas de Fluxo:** Proibido usar n8n, Make ou Zapier. Toda lógica de webhook, IA e cron jobs deve residir nas API Routes / Server Actions do Next.js na Vercel com estado persistido no Supabase.

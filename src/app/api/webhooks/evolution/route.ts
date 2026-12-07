@@ -157,7 +157,7 @@ export async function POST(req: NextRequest) {
       const historyList = rawHistory.map(({ role, content }) => ({ role, content }));
       const clientPushName = typeof data.pushName === 'string' ? data.pushName.trim() : undefined;
 
-      // 5. Acionamento da Dorothy (gemini-3.8-flash-lite + descoberta automática Gemini/Groq)
+      // 5. Acionamento da Dorothy (gemini-3.8-flash direto 25s -> fallback Groq llama-3.3-70b-versatile 15s)
       const replyText = await processConciergeMessage({
         userPhone,
         userName: clientPushName,
