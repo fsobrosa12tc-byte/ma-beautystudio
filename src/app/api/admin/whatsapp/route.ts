@@ -3,6 +3,15 @@ import { requireAdminApi } from '@/lib/admin-auth';
 
 export const dynamic = 'force-dynamic';
 
+const EVOLUTION_WEBHOOK_URL = 'https://ma-beautystudio-theta.vercel.app/api/webhooks/evolution';
+const EVOLUTION_WEBHOOK_CONFIG = {
+  enabled: true,
+  url: EVOLUTION_WEBHOOK_URL,
+  webhookByEvents: false,
+  webhookBase64: true,
+  events: ['MESSAGES_UPSERT'],
+};
+
 function evolutionConfig() {
   const rawUrl = (process.env.EVOLUTION_API_URL || '').trim().replace(/\/$/, '');
   const baseUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
@@ -11,12 +20,19 @@ function evolutionConfig() {
   return { baseUrl, apiKey, instance, configured: Boolean(rawUrl && apiKey) };
 }
 
-async function evolutionFetch(path: string, method: 'GET' | 'DELETE' = 'GET') {
+async function evolutionFetch(path: string, method: 'GET' | 'POST' | 'DELETE' = 'GET', body?: unknown) {
   const { baseUrl, apiKey } = evolutionConfig();
+  const headers: Record<string, string> = { apikey: apiKey };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+
   const res = await fetch(`${baseUrl}${path}`, {
     method,
-    headers: { apikey: apiKey },
+    headers,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     cache: 'no-store',
+    signal: AbortSignal.timeout(8000),
   });
   const text = await res.text();
   let json: any = null;
@@ -35,10 +51,56 @@ async function getState(): Promise<string> {
   return r.json?.instance?.state || r.json?.state || 'unknown';
 }
 
+function isWebhookMatching(raw: any): boolean {
+  const cfg = raw?.webhook ?? raw;
+  if (!cfg || typeof cfg !== 'object') return false;
+  const events: unknown[] = Array.isArray(cfg.events) ? cfg.events : [];
+  const byEvents = cfg.webhookByEvents ?? cfg.webhook_by_events;
+  const base64 = cfg.webhookBase64 ?? cfg.webhook_base64;
+  return (
+    cfg.enabled === true &&
+    cfg.url === EVOLUTION_WEBHOOK_URL &&
+    byEvents === false &&
+    base64 === true &&
+    events.length === 1 &&
+    events[0] === 'MESSAGES_UPSERT'
+  );
+}
+
+/**
+ * Verifica e sincroniza automaticamente o webhook oficial da instância na Evolution API
+ * sempre que o painel /admin consulta o status ou gera o QR Code.
+ */
+async function ensureEvolutionWebhookConfigured(instance: string): Promise<boolean> {
+  try {
+    const current = await evolutionFetch(`/webhook/find/${instance}`);
+    if (current.ok && isWebhookMatching(current.json)) {
+      return true;
+    }
+
+    let setRes = await evolutionFetch(`/webhook/set/${instance}`, 'POST', EVOLUTION_WEBHOOK_CONFIG);
+    // Algumas versões da Evolution API v2 encapsulam o payload em `{ webhook: { ... } }`
+    if (!setRes.ok && setRes.status === 400) {
+      setRes = await evolutionFetch(`/webhook/set/${instance}`, 'POST', {
+        webhook: EVOLUTION_WEBHOOK_CONFIG,
+      });
+    }
+
+    if (!setRes.ok) {
+      console.warn(`Falha ao sincronizar webhook Evolution (HTTP ${setRes.status}):`, setRes.json);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('Erro ao verificar/sincronizar webhook Evolution:', err);
+    return false;
+  }
+}
+
 /**
  * GET /api/admin/whatsapp
- *  - padrão: consulta o estado; se desconectado, gera QR Code + código de pareamento.
- *  - ?poll=1: apenas consulta o estado (não gera novo QR, para não invalidar o QR em leitura).
+ *  - padrão: consulta o estado e sincroniza o webhook; se desconectado, gera QR Code + código de pareamento.
+ *  - ?poll=1: apenas consulta o estado e garante o webhook (não gera novo QR).
  */
 export async function GET(req: NextRequest) {
   const auth = await requireAdminApi();
@@ -50,21 +112,24 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const state = await getState();
+    const [state, webhookSynced] = await Promise.all([
+      getState(),
+      ensureEvolutionWebhookConfigured(instance),
+    ]);
     const checkedAt = new Date().toISOString();
 
     if (state === 'open') {
-      return NextResponse.json({ connected: true, state, checkedAt });
+      return NextResponse.json({ connected: true, state, checkedAt, webhookSynced });
     }
 
     if (req.nextUrl.searchParams.get('poll') === '1') {
-      return NextResponse.json({ connected: false, state, checkedAt });
+      return NextResponse.json({ connected: false, state, checkedAt, webhookSynced });
     }
 
     const connect = await evolutionFetch(`/instance/connect/${instance}`);
     if (!connect.ok) {
       return NextResponse.json(
-        { connected: false, state, checkedAt, error: `Falha ao gerar QR Code (HTTP ${connect.status})` },
+        { connected: false, state, checkedAt, webhookSynced, error: `Falha ao gerar QR Code (HTTP ${connect.status})` },
         { status: 502 }
       );
     }
@@ -80,6 +145,7 @@ export async function GET(req: NextRequest) {
       connected: false,
       state,
       checkedAt,
+      webhookSynced,
       qrCodeBase64,
       pairingCode: connect.json?.pairingCode || connect.json?.qrcode?.pairingCode || null,
     });
