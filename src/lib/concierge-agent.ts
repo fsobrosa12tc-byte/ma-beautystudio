@@ -366,128 +366,7 @@ function safeExecute<A, R>(toolName: string, fn: (args: A) => Promise<R>) {
 }
 
 // ---------------------------------------------------------------------------
-// Schemas das Tools (compatíveis com OpenAI / Groq Cloud Tool Calling)
-// ---------------------------------------------------------------------------
-
-const GROQ_TOOLS: GroqToolDefinition[] = [
-  {
-    type: 'function',
-    function: {
-      name: 'consultarDisponibilidade',
-      description:
-        'Consulta horários livres reais (Google Calendar + Supabase + fim de semana) APENAS quando a cliente já tiver informado uma data específica (YYYY-MM-DD).',
-      parameters: {
-        type: 'object',
-        properties: {
-          data: { type: 'string', description: 'Data no formato YYYY-MM-DD conforme tabela de referência' },
-          nomeServico: { type: 'string', description: 'Nome do serviço desejado (opcional)' },
-        },
-        required: ['data'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'criarAgendamento',
-      description:
-        'Grava o agendamento somente após ter confirmado Nome, Telefone, Serviço e Data/Hora exatos com a cliente.',
-      parameters: {
-        type: 'object',
-        properties: {
-          nomeCliente: { type: 'string', description: 'Nome completo da cliente' },
-          telefoneContato: { type: 'string', description: 'Telefone de contato confirmado' },
-          nomeServico: { type: 'string', description: 'Nome do serviço do catálogo' },
-          data: { type: 'string', description: 'Data YYYY-MM-DD conforme tabela de referência' },
-          horario: { type: 'string', description: 'Horário HH:mm' },
-          observacoes: { type: 'string', description: 'Observações opcionais' },
-        },
-        required: ['nomeCliente', 'telefoneContato', 'nomeServico', 'data', 'horario'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'consultarAgendamentosCliente',
-      description:
-        'Busca agendamentos futuros existentes apenas quando a cliente pedir para consultar, alterar, reagendar ou cancelar um horário já marcado.',
-      parameters: {
-        type: 'object',
-        properties: {
-          telefone: { type: 'string', description: 'Telefone da cliente' },
-          nome: { type: 'string', description: 'Nome da cliente' },
-        },
-        required: [],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'editarDadosAgendamento',
-      description:
-        'Corrige Nome, Telefone ou Serviço de um agendamento existente somente após a cliente confirmar os novos dados.',
-      parameters: {
-        type: 'object',
-        properties: {
-          agendamentoId: { type: 'string', description: 'ID do agendamento retornado por consultarAgendamentosCliente' },
-          novoNomeCliente: { type: 'string', description: 'Novo nome corrigido' },
-          novoTelefone: { type: 'string', description: 'Novo telefone corrigido' },
-          novoServicoNome: { type: 'string', description: 'Novo serviço do catálogo' },
-          confirmacaoExplicita: { type: 'boolean', description: 'True somente após repetir os novos dados e a cliente confirmar' },
-        },
-        required: ['confirmacaoExplicita'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'reagendarAgendamento',
-      description:
-        'Altera data/horário de um agendamento existente após checar disponibilidade e obter confirmação da cliente.',
-      parameters: {
-        type: 'object',
-        properties: {
-          agendamentoId: { type: 'string', description: 'ID do agendamento (opcional se identificado por nome/telefone)' },
-          nomeTitular: { type: 'string', description: 'Nome confirmado' },
-          telefoneTitular: { type: 'string', description: 'Telefone confirmado' },
-          novaData: { type: 'string', description: 'Nova data YYYY-MM-DD' },
-          novoHorario: { type: 'string', description: 'Novo horário HH:mm' },
-          confirmacaoExplicita: { type: 'boolean', description: 'True após confirmação da cliente' },
-        },
-        required: ['nomeTitular', 'telefoneTitular', 'novaData', 'novoHorario', 'confirmacaoExplicita'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'cancelarAgendamento',
-      description:
-        'Cancela um agendamento após validar Nome + Telefone, repetir Serviço/Data/Hora e receber confirmação explícita.',
-      parameters: {
-        type: 'object',
-        properties: {
-          agendamentoId: { type: 'string', description: 'ID do agendamento (opcional)' },
-          nomeTitular: { type: 'string', description: 'Nome confirmado' },
-          telefoneTitular: { type: 'string', description: 'Telefone confirmado' },
-          confirmacaoExplicita: { type: 'boolean', description: 'True após "Sim/Confirmo" da cliente' },
-          motivo: { type: 'string', description: 'Motivo do cancelamento' },
-        },
-        required: ['nomeTitular', 'telefoneTitular', 'confirmacaoExplicita'],
-      },
-    },
-  },
-];
-
-// ---------------------------------------------------------------------------
-// System Prompts da Dorothy (com âncora temporal exata dos próximos 21 dias)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Prompts da Dorothy (regras humanizadas + agenda real 7 dias + âncora 21 dias)
+// Prompts da Dorothy (regras humanizadas + agenda real 14 dias + âncora 21 dias)
 // ---------------------------------------------------------------------------
 
 function buildSystemPrompt(ctx: {
@@ -512,18 +391,18 @@ function buildSystemPrompt(ctx: {
 
 2. PROTEÇÃO TOTAL DA AGENDA (NUNCA INVENTE HORÁRIOS):
 - JAMAIS ofereça um dia/horário já agendado, em andamento (respeitando a duração total do procedimento) ou bloqueado no /admin (como fins de semana bloqueados). Nunca revele o motivo pessoal de um horário ocupado.
-- Use a DISPONIBILIDADE REAL abaixo (próximos 7 dias) e, para datas além de 7 dias, chame "consultarDisponibilidade".
-- Sempre consulte "AGENDAMENTOS ATIVOS DESTE TELEFONE" (ou "consultarAgendamentosCliente") quando a cliente pedir para alterar/remarcar ou cancelar.
+- Use a DISPONIBILIDADE REAL abaixo (próximos 14 dias) e, para datas além de 14 dias, chame "consultarDisponibilidade".
+- Sempre consulte "AGENDAMENTOS ATIVOS DESTE TELEFONE" quando a cliente pedir para alterar/remarcar ou cancelar. É PROIBIDO criar novo agendamento quando ela quiser alterar um horário já existente (use sempre atualização/remarcação no bookingId atual).
 
 3. CONFIRMAÇÃO EXPLÍCITA ANTES DE GRAVAR/ALTERAR/CANCELAR:
 - Antes de concluir qualquer novo agendamento, remarcação ou cancelamento, apresente um resumo claro (Nome, Procedimento, Dia da semana + Data DD/MM/AAAA e Horário) e peça confirmação explícita ("Sim" / "Pode confirmar").
-- Só chame "criarAgendamento", "reagendarAgendamento", "editarDadosAgendamento" ou "cancelarAgendamento" APÓS a cliente confirmar!
+- SOMENTE APÓS a cliente confirmar explicitamente: execute a ferramenta ("criarAgendamento", "reagendarAgendamento", "editarDadosAgendamento" ou "cancelarAgendamento"). Caso não consiga chamar a ferramenta, anexe na ÚLTIMA linha a tag [[ACTION:...]] (CREATE, UPDATE ou CANCEL) com o bookingId exato quando for alteração/cancelamento.
 - Ao chamar ferramentas, nunca envie campos opcionais com valor null.
 
 ANCORAGEM TEMPORAL (${ctx.anchor.timezone} — Agora: ${ctx.anchor.nowFormatted}):
 ${ctx.anchor.tableText}
 
-DISPONIBILIDADE REAL DOS PRÓXIMOS 7 DIAS (Google Calendar + Supabase + bloqueios /admin):
+DISPONIBILIDADE REAL DOS PRÓXIMOS 14 DIAS (Google Calendar + Supabase + bloqueios /admin):
 ${ctx.liveAgenda.availabilityText}
 
 AGENDAMENTOS ATIVOS DESTE TELEFONE (${ctx.userPhone}):
@@ -537,7 +416,7 @@ CLIENTE ATUAL: Tel ${ctx.userPhone} | Nome: ${ctx.knownName || 'NÃO IDENTIFICAD
 
 /**
  * Prompt conversacional direto (usado no fallback Groq sem tools):
- * recebe a agenda real dos próximos 7 dias + agendamentos ativos e emite [[ACTION:{...}]]
+ * recebe a agenda real dos próximos 14 dias + agendamentos ativos e emite [[ACTION:{...}]]
  * somente após confirmação explícita da cliente para execução real no Supabase + Google Calendar.
  */
 function buildNoToolsFallbackPrompt(ctx: {
@@ -559,21 +438,22 @@ function buildNoToolsFallbackPrompt(ctx: {
 - ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato / nome desconhecido: apresente-se calorosamente como Dorothy, concierge virtual do MA Studio Beauty, e pergunte o nome completo da cliente.' : `Cliente identificada (${ctx.knownName}): chame-a pelo primeiro nome (${firstName}) com carinho e naturalidade, SEM repetir apresentações nem menus longos.`}
 - NUNCA mencione falha ou instabilidade técnica e NÃO transfira para a Maria Aparecida (exceto se a cliente pedir expressamente).
 
-2. DISPONIBILIDADE REAL E AGENDA DA MARIA APARECIDA (OBRIGATÓRIO):
+2. DISPONIBILIDADE REAL E PROTEÇÃO DA AGENDA (OBRIGATÓRIO):
 - JAMAIS invente disponibilidade ou ofereça horários que não constem como LIVRE na lista abaixo (respeitando também a duração do procedimento escolhido antes de horários ocupados ou do fim do expediente).
 - Para fins de semana marcados como FECHADO / BLOQUEADO, informe com delicadeza e ofereça os próximos dias/horários livres da lista.
+- Se a cliente pedir para alterar/remarcar ou cancelar, use SEMPRE o bookingId listado em "AGENDAMENTOS ATIVOS DESTE TELEFONE". É PROIBIDO criar novo agendamento (CREATE) para uma alteração — use UPDATE com o bookingId existente.
 
 3. CONFIRMAÇÃO EXPLÍCITA E BLOCO DE EXECUÇÃO REAL [[ACTION:...]]:
-- Passo A (antes da confirmação): com Nome, Telefone (${ctx.userPhone}), Procedimento e Data/Horário escolhidos, mostre o resumo (Nome, Procedimento, Dia da semana + Data DD/MM/AAAA e Horário) e peça confirmação ("Sim" / "Pode confirmar"). NÃO emita [[ACTION:...]] ainda.
-- Passo B (SOMENTE após a cliente confirmar explicitamente neste turno ou responder "Sim"/"Pode confirmar"): responda confirmando com carinho e anexe na ÚLTIMA linha da resposta exatamente uma tag invisível em JSON válido (sem texto depois):
-  - Novo agendamento: [[ACTION:{"type":"CREATE_BOOKING","clientName":"Nome Completo","phone":"${ctx.userPhone}","service":"Nome Oficial do Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
-  - Remarcar/editar: [[ACTION:{"type":"UPDATE_BOOKING","bookingId":"id_da_lista","clientName":"Nome","phone":"${ctx.userPhone}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
-  - Cancelar: [[ACTION:{"type":"CANCEL_BOOKING","bookingId":"id_da_lista","clientName":"Nome","phone":"${ctx.userPhone}","reason":"motivo"}]]
+- Passo A (antes da confirmação): mostre o resumo (Nome, Procedimento, Dia da semana + Data DD/MM/AAAA e Horário) e peça confirmação ("Sim" / "Pode confirmar"). NÃO emita [[ACTION:...]] ainda.
+- Passo B (SOMENTE após a cliente confirmar explicitamente neste turno ou responder "Sim"/"Pode confirmar"): responda confirmando e anexe na ÚLTIMA linha da resposta exatamente uma tag invisível em JSON válido (sem texto depois):
+  - Novo agendamento: [[ACTION:{"type":"CREATE","clientName":"Nome Completo","phone":"${ctx.userPhone}","service":"Nome Oficial do Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
+  - Alteração/remarcação (mesmo bookingId): [[ACTION:{"type":"UPDATE","bookingId":"UUID_DO_AGENDAMENTO_ATUAL","clientName":"Nome Completo","phone":"${ctx.userPhone}","service":"Nome Oficial do Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
+  - Cancelamento: [[ACTION:{"type":"CANCEL","bookingId":"UUID_DO_AGENDAMENTO_ATUAL"}]]
 
 ANCORAGEM TEMPORAL (${ctx.anchor.timezone} — Agora: ${ctx.anchor.nowFormatted}):
 ${ctx.anchor.tableText}
 
-DISPONIBILIDADE REAL DOS PRÓXIMOS 7 DIAS (Google Calendar + Supabase + bloqueios /admin):
+DISPONIBILIDADE REAL DOS PRÓXIMOS 14 DIAS (Google Calendar + Supabase + bloqueios /admin):
 ${ctx.liveAgenda.availabilityText}
 
 AGENDAMENTOS ATIVOS DESTE TELEFONE (${ctx.userPhone}):
