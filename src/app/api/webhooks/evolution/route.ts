@@ -12,6 +12,34 @@ export const maxDuration = 60;
 
 // Sem sleep no servidor: a "digitação" é simulada pela própria Evolution API (campo delay do sendText).
 const EVOLUTION_REPLY_DELAY_MS = 1800;
+const MESSAGE_ID_TTL_MS = 5 * 60 * 1000; // TTL de 5 minutos para deduplicação síncrona em memória
+
+const globalForWebhookDedup = globalThis as unknown as {
+  __dorothyProcessedMessageIds?: Set<string>;
+};
+
+const processedMessageIds: Set<string> =
+  globalForWebhookDedup.__dorothyProcessedMessageIds ??
+  (globalForWebhookDedup.__dorothyProcessedMessageIds = new Set<string>());
+
+/**
+ * Registra o message.key.id de forma 100% síncrona em memória (Set com TTL de 5 min).
+ * Retorna false imediatamente se o ID já estiver em processamento ou já tiver sido processado,
+ * eliminando race conditions entre webhooks duplicados/paralelos da Evolution API.
+ */
+function claimInMemoryMessageId(messageId: string): boolean {
+  if (processedMessageIds.has(messageId)) {
+    return false;
+  }
+  processedMessageIds.add(messageId);
+  const timer = setTimeout(() => {
+    processedMessageIds.delete(messageId);
+  }, MESSAGE_ID_TTL_MS);
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+    timer.unref();
+  }
+  return true;
+}
 
 function isIgnoredRemoteJid(remoteJid: string): boolean {
   if (!remoteJid) return true;
@@ -95,9 +123,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const messageId: string | undefined = typeof data.key.id === 'string' ? data.key.id : undefined;
+    const rawMessageId = body?.data?.key?.id;
+    const messageId: string | undefined =
+      typeof rawMessageId === 'string' && rawMessageId.trim().length > 0 ? rawMessageId.trim() : undefined;
 
-    // 2. Carrega sessão atual para checar Human Handoff e idempotência por message.key.id
+    // TRAVA 3 (Idempotência Síncrona em Memória - TTL 5 min): bloqueia duplicatas concorrentes antes de qualquer await
+    if (messageId && !claimInMemoryMessageId(messageId)) {
+      return NextResponse.json({ duplicated: true, source: 'memory' }, { status: 200 });
+    }
+
+    // 2. Carrega sessão atual para checar Human Handoff e idempotência persistida no Supabase
     const { data: initialSession } = await supabase
       .from('chat_sessions')
       .select('ia_pausada_ate, historico_mensagens, contexto_atual')
@@ -111,10 +146,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Idempotência contra retentativas da Evolution API
+    // Idempotência persistida no Supabase contra retentativas após reinício de container
     const isNewMessage = await claimMessageIdInSession(supabase, userPhone, messageId, initialSession);
     if (!isNewMessage) {
-      return NextResponse.json({ duplicated: true }, { status: 200 });
+      return NextResponse.json({ duplicated: true, source: 'supabase' }, { status: 200 });
     }
 
     // 3. Extração da mensagem do usuário (Texto ou Áudio via Groq Whisper-large-v3)

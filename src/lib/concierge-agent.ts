@@ -1,10 +1,5 @@
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { generateText, tool } from 'ai';
-import Groq from 'groq-sdk';
-import type {
-  ChatCompletionMessageParam,
-  ChatCompletionTool,
-} from 'groq-sdk/resources/chat/completions';
 import { fromZonedTime } from 'date-fns-tz';
 import { z } from 'zod';
 import {
@@ -19,17 +14,29 @@ import { OFFICIAL_SERVICES, STUDIO_CONFIG } from './constants';
 import { buildTemporalAnchor, getStudioDateParts, type TemporalAnchor } from './date-anchor';
 import { getSupabaseServerClient } from './supabase';
 
-// Primário direto no Google Gemini; fallback imediato e dinâmico na Groq Cloud.
+// Primário direto no Google Gemini; fallback resiliente (com tools -> sem tools) na Groq Cloud.
 const PRIMARY_MODEL = 'gemini-3.8-flash';
 const DEFAULT_GEMINI_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash'] as const;
+const GEMINI_MAX_STEPS = 3; // Limite estrito para evitar estouro de RPM (429) no plano gratuito
+
 const GROQ_EXCLUDED_REGEX = /whisper|tts|orpheus|guard|embed|distil/i;
-const GEMINI_TIMEOUT_MS = 25_000;
-const GROQ_TIMEOUT_MS = 15_000;
-const OVERALL_AI_BUDGET_MS = 45_000;
-const DISCOVERY_TIMEOUT_MS = 2_500;
+const GROQ_DEFAULT_FALLBACK_MODELS = [
+  'llama-3.3-70b-versatile',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.1-8b-instant',
+] as const;
+const GROQ_MODELS_CACHE_TTL_MS = 10 * 60 * 1000; // Cache de 10 minutos em memória
+const GEMINI_MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
+const GEMINI_RATE_LIMIT_COOLDOWN_MS = 25 * 1000;
+const GROQ_MAX_TOOL_STEPS = 3;
+const GROQ_MAX_TOOL_CANDIDATES = 3;
+
+const GEMINI_TIMEOUT_MS = 18_000;
+const GROQ_CALL_TIMEOUT_MS = 14_000;
+const DISCOVERY_TIMEOUT_MS = 4_000;
 const MAX_HISTORY_MESSAGES = 6;
 const TEMPERATURE = 0.2;
-const MAX_TOKENS = 380;
+const MAX_TOKENS = 550;
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 const SERVICES_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -52,7 +59,58 @@ interface ActiveAppointmentItem {
   servicoNome: string;
 }
 
-let servicesCache: { at: number; items: CatalogService[] } | null = null;
+interface GroqToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: {
+      type: 'object';
+      properties: Record<string, { type: string; description: string }>;
+      required: string[];
+    };
+  };
+}
+
+interface GroqToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+type GroqChatMessage =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string | null; tool_calls?: GroqToolCall[] }
+  | { role: 'tool'; tool_call_id: string; content: string };
+
+interface GroqChatCompletionResponse {
+  choices?: Array<{
+    message?: {
+      role?: string;
+      content?: string | null;
+      tool_calls?: GroqToolCall[];
+    };
+    finish_reason?: string;
+  }>;
+}
+
+interface DorothyModelCaches {
+  services?: { at: number; items: CatalogService[] } | null;
+  groqModels?: { at: number; models: string[] } | null;
+  geminiModels?: { at: number; models: string[] } | null;
+  primaryGeminiNotFoundUntil?: number;
+  geminiRateLimitedUntil?: number;
+}
+
+const globalForDorothy = globalThis as unknown as {
+  __dorothyModelCaches?: DorothyModelCaches;
+};
+
+const modelCaches: DorothyModelCaches =
+  globalForDorothy.__dorothyModelCaches ?? (globalForDorothy.__dorothyModelCaches = {});
 
 // ---------------------------------------------------------------------------
 // Utilitários
@@ -64,6 +122,27 @@ function normalizeText(value: string): string {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .trim();
+}
+
+function cleanAssistantReply(raw: string): string {
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .replace(/<function=[^>]*>[\s\S]*?<\/function>/gi, '')
+    .trim();
+}
+
+function sanitizeToolArgs(rawArgs: unknown): Record<string, unknown> {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+    return {};
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rawArgs as Record<string, unknown>)) {
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string' && value.trim() === '') continue;
+    clean[key] = value;
+  }
+  return clean;
 }
 
 function phonesMatch(phoneA: string, phoneB: string): boolean {
@@ -129,8 +208,8 @@ function formatPrice(price: number | null): string {
 async function loadServicesCatalog(
   supabase: ReturnType<typeof getSupabaseServerClient>
 ): Promise<CatalogService[]> {
-  if (servicesCache && Date.now() - servicesCache.at < SERVICES_CACHE_TTL_MS) {
-    return servicesCache.items;
+  if (modelCaches.services && Date.now() - modelCaches.services.at < SERVICES_CACHE_TTL_MS) {
+    return modelCaches.services.items;
   }
   try {
     const { data, error } = await supabase
@@ -146,7 +225,7 @@ async function loadServicesCatalog(
         precoBase: s.preco_base === null || s.preco_base === undefined ? null : Number(s.preco_base),
         elegivelManutencao: Boolean(s.elegivel_manutencao),
       }));
-      servicesCache = { at: Date.now(), items };
+      modelCaches.services = { at: Date.now(), items };
       return items;
     }
   } catch (err) {
@@ -208,7 +287,7 @@ async function searchFutureAppointments(
     const phoneOk = targetPhone ? phonesMatch(targetPhone, cTel) : false;
     const nameOk = targetName ? namesMatch(targetName, cNome) : false;
 
-    if ((params.telefone && !phoneOk) && !(params.nome && nameOk)) continue;
+    if (params.telefone && !phoneOk && !(params.nome && nameOk)) continue;
     if (!params.telefone && params.nome && !nameOk) continue;
     if (!params.telefone && !params.nome && !phoneOk) continue;
     if (params.telefone && params.nome && !phoneOk && !nameOk) continue;
@@ -243,11 +322,14 @@ function scoreFlashModel(modelId: string): number {
   return score;
 }
 
-async function discoverActiveGeminiFlashModels(apiKey: string, timeoutMs: number): Promise<string[]> {
+async function discoverActiveGeminiFlashModels(apiKey: string): Promise<string[]> {
+  if (modelCaches.geminiModels && Date.now() - modelCaches.geminiModels.at < GEMINI_MODELS_CACHE_TTL_MS) {
+    return modelCaches.geminiModels.models;
+  }
   try {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-      { method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(Math.min(DISCOVERY_TIMEOUT_MS, timeoutMs)) }
+      { method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) }
     );
     if (!res.ok) return [...DEFAULT_GEMINI_FALLBACKS].slice(0, 1);
 
@@ -271,25 +353,56 @@ async function discoverActiveGeminiFlashModels(apiKey: string, timeoutMs: number
       .map((m) => (m.name || '').replace(/^models\//, ''))
       .sort((a, b) => scoreFlashModel(b) - scoreFlashModel(a));
 
-    return candidates.length > 0 ? candidates.slice(0, 1) : [...DEFAULT_GEMINI_FALLBACKS].slice(0, 1);
+    const selected = candidates.length > 0 ? candidates.slice(0, 1) : [...DEFAULT_GEMINI_FALLBACKS].slice(0, 1);
+    modelCaches.geminiModels = { at: Date.now(), models: selected };
+    return selected;
   } catch (err) {
     console.warn('[DOROTHY] Falha ao listar modelos Gemini em v1beta/models:', err);
     return [...DEFAULT_GEMINI_FALLBACKS].slice(0, 1);
   }
 }
 
-async function discoverActiveGroqModels(groqApiKey: string, timeoutMs: number): Promise<string[]> {
+function rankGroqConversationalModel(id: string): number {
+  const lower = id.toLowerCase();
+  if (lower === 'llama-3.3-70b-versatile') return 0;
+  if (lower === 'meta-llama/llama-4-scout-17b-16e-instruct') return 1;
+  if (lower.includes('llama-3.3-70b')) return 2;
+  if (lower.includes('llama-4-scout')) return 3;
+  if (lower.includes('llama-4')) return 4;
+  if (lower === 'llama-3.1-8b-instant' || lower.includes('llama-3.1-8b')) return 5;
+  if (lower.includes('llama')) return 6;
+  if (lower.includes('qwen')) return 7;
+  if (lower.includes('compound') || lower.includes('gpt-oss')) return 9;
+  return 8;
+}
+
+/**
+ * Consulta GET https://api.groq.com/openai/v1/models com cache em memória de 10 minutos,
+ * filtrando apenas modelos conversacionais ativos (excluindo whisper, tts, orpheus, guard, embed, distil)
+ * e priorizando llama-3.3-70b-versatile e meta-llama/llama-4-scout-17b-16e-instruct.
+ */
+async function discoverActiveGroqModels(groqApiKey: string): Promise<string[]> {
+  if (
+    modelCaches.groqModels &&
+    Date.now() - modelCaches.groqModels.at < GROQ_MODELS_CACHE_TTL_MS &&
+    modelCaches.groqModels.models.length > 0
+  ) {
+    return modelCaches.groqModels.models;
+  }
+
   try {
     const key = groqApiKey.trim();
     const res = await fetch('https://api.groq.com/openai/v1/models', {
       method: 'GET',
       headers: { Authorization: `Bearer ${key}` },
       cache: 'no-store',
-      signal: AbortSignal.timeout(Math.min(DISCOVERY_TIMEOUT_MS, timeoutMs)),
+      signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
     });
+
     if (!res.ok) {
-      console.error(`[DOROTHY] Falha ao consultar modelos da Groq (HTTP ${res.status}).`);
-      return [];
+      const bodyText = await res.text().catch(() => '');
+      console.error('[DOROTHY GROQ ERROR]', `GET /openai/v1/models HTTP ${res.status}: ${bodyText}`);
+      return [...GROQ_DEFAULT_FALLBACK_MODELS];
     }
 
     const json = (await res.json()) as {
@@ -300,26 +413,76 @@ async function discoverActiveGroqModels(groqApiKey: string, timeoutMs: number): 
       .filter((m) => Boolean(m.id?.trim()) && m.active !== false)
       .map((m) => (m.id || '').trim());
 
-    const availableModels = rawActiveModels.filter((id) => !GROQ_EXCLUDED_REGEX.test(id));
-    console.log('[DOROTHY GROQ MODELS]', availableModels);
+    const conversationalModels = rawActiveModels.filter((id) => !GROQ_EXCLUDED_REGEX.test(id));
+    if (conversationalModels.length === 0) {
+      return [...GROQ_DEFAULT_FALLBACK_MODELS];
+    }
 
-    // Ordena modelos conversacionais Llama/Qwen primeiro, mantendo TODOS os IDs habilitados retornados pela API
-    const rank = (id: string) => {
-      const lower = id.toLowerCase();
-      if (lower.includes('llama-3.3-70b')) return 0;
-      if (lower.includes('llama-3.1-8b')) return 1;
-      if (lower.includes('llama-4')) return 2;
-      if (lower.includes('llama')) return 3;
-      if (lower.includes('qwen')) return 4;
-      if (lower.includes('gpt-oss') || lower.includes('compound')) return 8;
-      return 5;
-    };
+    const sorted = [...conversationalModels].sort(
+      (a, b) => rankGroqConversationalModel(a) - rankGroqConversationalModel(b)
+    );
 
-    return [...availableModels].sort((a, b) => rank(a) - rank(b));
-  } catch (err) {
-    console.error('[DOROTHY] Falha ao listar modelos ativos na Groq Cloud:', err);
-    return [];
+    modelCaches.groqModels = { at: Date.now(), models: sorted };
+    console.log('[DOROTHY GROQ MODELS]', sorted);
+    return sorted;
+  } catch (error) {
+    console.error('[DOROTHY GROQ ERROR]', error);
+    return [...GROQ_DEFAULT_FALLBACK_MODELS];
   }
+}
+
+async function callGroqChatCompletions(params: {
+  apiKey: string;
+  model: string;
+  messages: GroqChatMessage[];
+  tools?: GroqToolDefinition[];
+  timeoutMs?: number;
+}): Promise<GroqChatCompletionResponse> {
+  const body: Record<string, unknown> = {
+    model: params.model,
+    messages: params.messages,
+    temperature: TEMPERATURE,
+    max_tokens: MAX_TOKENS,
+  };
+
+  if (params.tools && params.tools.length > 0) {
+    body.tools = params.tools;
+    body.tool_choice = 'auto';
+  }
+
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.apiKey}`,
+    },
+    body: JSON.stringify(body),
+    cache: 'no-store',
+    signal: AbortSignal.timeout(params.timeoutMs ?? GROQ_CALL_TIMEOUT_MS),
+  });
+
+  const rawText = await res.text();
+  if (!res.ok) {
+    let detail = rawText.slice(0, 600);
+    try {
+      const parsed = JSON.parse(rawText) as {
+        error?: { message?: string; code?: string; failed_generation?: string };
+      };
+      if (parsed?.error) {
+        const parts = [
+          parsed.error.code ? `code=${parsed.error.code}` : '',
+          parsed.error.message || '',
+          parsed.error.failed_generation ? `failed_generation=${parsed.error.failed_generation}` : '',
+        ].filter(Boolean);
+        if (parts.length > 0) detail = parts.join(' | ');
+      }
+    } catch {
+      // mantém rawText truncado
+    }
+    throw new Error(`Groq HTTP ${res.status} (${params.model}): ${detail}`);
+  }
+
+  return JSON.parse(rawText) as GroqChatCompletionResponse;
 }
 
 function isQuotaOrRateLimitError(error: unknown): boolean {
@@ -364,20 +527,21 @@ function safeExecute<A, R>(toolName: string, fn: (args: A) => Promise<R>) {
 }
 
 // ---------------------------------------------------------------------------
-// Schemas das Tools (compartilhados entre Gemini e fallback Groq Cloud)
+// Schemas das Tools (compatíveis com OpenAI / Groq Cloud Tool Calling)
 // ---------------------------------------------------------------------------
 
-const GROQ_TOOLS: ChatCompletionTool[] = [
+const GROQ_TOOLS: GroqToolDefinition[] = [
   {
     type: 'function',
     function: {
       name: 'consultarDisponibilidade',
-      description: 'Consulta horários livres reais (Google Calendar + Supabase + fim de semana) para uma data YYYY-MM-DD.',
+      description:
+        'Consulta horários livres reais (Google Calendar + Supabase + fim de semana) APENAS quando a cliente já tiver informado uma data específica (YYYY-MM-DD).',
       parameters: {
         type: 'object',
         properties: {
           data: { type: 'string', description: 'Data no formato YYYY-MM-DD conforme tabela de referência' },
-          nomeServico: { type: 'string', description: 'Nome do serviço desejado' },
+          nomeServico: { type: 'string', description: 'Nome do serviço desejado (opcional)' },
         },
         required: ['data'],
       },
@@ -387,7 +551,8 @@ const GROQ_TOOLS: ChatCompletionTool[] = [
     type: 'function',
     function: {
       name: 'criarAgendamento',
-      description: 'Grava o agendamento após confirmar Nome, Telefone, Serviço e Data/Hora. Revalida conflitos em tempo real.',
+      description:
+        'Grava o agendamento somente após ter confirmado Nome, Telefone, Serviço e Data/Hora exatos com a cliente.',
       parameters: {
         type: 'object',
         properties: {
@@ -406,13 +571,15 @@ const GROQ_TOOLS: ChatCompletionTool[] = [
     type: 'function',
     function: {
       name: 'consultarAgendamentosCliente',
-      description: 'Busca agendamentos futuros ativos pelo telefone e/ou nome da cliente.',
+      description:
+        'Busca agendamentos futuros existentes apenas quando a cliente pedir para consultar, alterar, reagendar ou cancelar um horário já marcado.',
       parameters: {
         type: 'object',
         properties: {
           telefone: { type: 'string', description: 'Telefone da cliente' },
           nome: { type: 'string', description: 'Nome da cliente' },
         },
+        required: [],
       },
     },
   },
@@ -420,7 +587,8 @@ const GROQ_TOOLS: ChatCompletionTool[] = [
     type: 'function',
     function: {
       name: 'editarDadosAgendamento',
-      description: 'Corrige Nome, Telefone ou Serviço de um agendamento existente somente após a cliente confirmar os novos dados.',
+      description:
+        'Corrige Nome, Telefone ou Serviço de um agendamento existente somente após a cliente confirmar os novos dados.',
       parameters: {
         type: 'object',
         properties: {
@@ -438,7 +606,8 @@ const GROQ_TOOLS: ChatCompletionTool[] = [
     type: 'function',
     function: {
       name: 'reagendarAgendamento',
-      description: 'Altera data/horário de um agendamento após checar disponibilidade e obter confirmação da cliente.',
+      description:
+        'Altera data/horário de um agendamento existente após checar disponibilidade e obter confirmação da cliente.',
       parameters: {
         type: 'object',
         properties: {
@@ -457,7 +626,8 @@ const GROQ_TOOLS: ChatCompletionTool[] = [
     type: 'function',
     function: {
       name: 'cancelarAgendamento',
-      description: 'Cancela um agendamento após validar Nome + Telefone, repetir Serviço/Data/Hora e receber confirmação explícita.',
+      description:
+        'Cancela um agendamento após validar Nome + Telefone, repetir Serviço/Data/Hora e receber confirmação explícita.',
       parameters: {
         type: 'object',
         properties: {
@@ -474,7 +644,7 @@ const GROQ_TOOLS: ChatCompletionTool[] = [
 ];
 
 // ---------------------------------------------------------------------------
-// System Prompt da Dorothy (com âncora temporal exata dos próximos 21 dias)
+// System Prompts da Dorothy (com âncora temporal exata dos próximos 21 dias)
 // ---------------------------------------------------------------------------
 
 function buildSystemPrompt(ctx: {
@@ -495,6 +665,7 @@ REGRAS DE RESPOSTA:
 - Fora do escopo do estúdio: recuse em 1 linha com delicadeza.
 - Valores: use só o catálogo; se "valor sob consulta", diga que é confirmado no atendimento e siga para o agendamento.
 - Nunca revele motivo de horário ocupado. Sem taxa de reserva; pagamento no estúdio.
+- Ao usar ferramentas, nunca envie argumentos com valor null (omita campos opcionais não preenchidos). Se a cliente ainda não informou uma data para agendar, NÃO chame nenhuma ferramenta — apenas pergunte qual dia e período ela prefere.
 
 ANCORAGEM TEMPORAL (OBRIGATÓRIA — NÃO CALCULE DATAS MENTALMENTE):
 - Data e hora atual (${ctx.anchor.timezone}): ${ctx.anchor.nowFormatted}
@@ -502,7 +673,7 @@ ANCORAGEM TEMPORAL (OBRIGATÓRIA — NÃO CALCULE DATAS MENTALMENTE):
 ${ctx.anchor.tableText}
 
 FLUXO DE ATENDIMENTO E GESTÃO:
-1. Sem nome: pergunte nome e procedimento. Dúvidas: responda com o catálogo.
+1. Sem nome: pergunte nome e procedimento. Se já escolheu o procedimento mas falta a data, pergunte qual dia e período (manhã ou tarde) ela prefere.
 2. Dia + serviço: chame "consultarDisponibilidade" e ofereça 2-3 horários livres reais.
    - Se retornar "motivo: FIM_DE_SEMANA_BLOQUEADO": responda de forma calorosa, acolhedora e humanizada explicando que no dia "dataFormatada" ("diaSemana") o estúdio estará fechado/sem agenda aberta no momento, e já oferte gentilmente os próximos horários livres de "proximosDiasLivres" (ex.: sexta-feira ou segunda-feira).
    - Se retornar "motivo: SEM_HORARIOS_LIVRES": informe com carinho e oferte logo os horários de "proximosDiasLivres".
@@ -519,6 +690,40 @@ ${catalogLines}
 
 CLIENTE ATUAL: Tel ${ctx.userPhone} | Nome: ${ctx.knownName || 'NÃO IDENTIFICADO'}
 Lembre-se: responda em no máximo 4 linhas, sem devaneios, resolva dúvidas e agendamentos sozinha usando suas ferramentas e nunca transfira para a Maria sem necessidade.`;
+}
+
+/**
+ * Prompt conversacional direto (sem tools) acionado como segunda camada de fallback na Groq Cloud
+ * para que a Dorothy NUNCA envie mensagem de instabilidade técnica enquanto a Groq estiver online.
+ */
+function buildNoToolsFallbackPrompt(ctx: {
+  catalog: CatalogService[];
+  userPhone: string;
+  knownName: string;
+  anchor: TemporalAnchor;
+}): string {
+  const catalogLines = ctx.catalog
+    .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
+    .join('\n');
+
+  return `Você é Dorothy, atendente do MA Beauty Studio (Maria Aparecida da Silva — Manoel Viana/RS): manicure, pedicure, nail design e estética feminina.
+Tom: calorosa, educada, sem gírias, objetiva. Chame a cliente pelo nome se já souber.
+
+MODO DE ATENDIMENTO CONTÍNUO (2 a 4 linhas curtas, 1 pergunta por vez, listas apenas numeradas 1., 2., 3.):
+- NUNCA mencione erro, falha ou instabilidade técnica e NÃO transfira para a Maria Aparecida (exceto se a cliente pedir expressamente falar com ela).
+- Tire dúvidas sobre procedimentos usando apenas o CATÁLOGO abaixo (se "valor sob consulta", informe que o valor exato é confirmado no atendimento, sem taxa de reserva).
+- Conduza o agendamento coletando de forma natural os dados que ainda faltarem na conversa:
+  1. Nome completo da cliente (atual identificado: ${ctx.knownName || 'ainda não informado'})
+  2. Procedimento desejado (entre os 6 do catálogo)
+  3. Data / dia da semana e horário ou período desejado (expediente regular de segunda a sexta, das 08:30 às 19:00)
+  4. Confirmação do telefone de contato (${ctx.userPhone})
+- Importante: ainda não declare o horário como gravado/confirmado na agenda neste turno; se a cliente já tiver informado Nome, Serviço, Data e Horário, repita o resumo com carinho e peça apenas para ela confirmar com "1 - Sim, confirmar" para finalizar o registro na agenda.
+
+REFERÊNCIA DE DATAS (${ctx.anchor.timezone} — Agora: ${ctx.anchor.nowFormatted}):
+${ctx.anchor.tableText}
+
+CATÁLOGO OFICIAL:
+${catalogLines}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +745,7 @@ export async function processConciergeMessage(params: {
 
   if (!geminiApiKey && !groqApiKey) {
     console.error('[DOROTHY] Nenhuma chave de IA configurada (GOOGLE_GENERATIVE_AI_API_KEY / GROQ_API_KEY).');
-    return `Olá! Seja bem-vinda ao ${STUDIO_CONFIG.name}. Nossa assistente está em manutenção rápida; a Maria Aparecida responderá você pessoalmente em instantes.`;
+    return `Olá! Seja bem-vinda ao ${STUDIO_CONFIG.name}. Como posso ajudar você com seu agendamento hoje?`;
   }
 
   const supabase = getSupabaseServerClient();
@@ -635,8 +840,8 @@ export async function processConciergeMessage(params: {
         horario: string;
         observacoes?: string;
       }) => {
-        const cleanName = args.nomeCliente.trim();
-        const contactDigits = args.telefoneContato.replace(/\D/g, '');
+        const cleanName = (args.nomeCliente || '').trim();
+        const contactDigits = (args.telefoneContato || '').replace(/\D/g, '');
         if (cleanName.length < 2 || contactDigits.length < 8) {
           return { sucesso: false, motivo: 'DADOS_INCOMPLETOS', mensagem: 'Confirme o nome e o telefone da cliente.' };
         }
@@ -651,8 +856,8 @@ export async function processConciergeMessage(params: {
           };
         }
 
-        const dateYmd = normalizeDateInput(args.data);
-        const timeHm = normalizeTimeInput(args.horario);
+        const dateYmd = normalizeDateInput(args.data || '');
+        const timeHm = normalizeTimeInput(args.horario || '');
         if (!dateYmd || !timeHm) {
           return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data ou horário inválidos.' };
         }
@@ -808,7 +1013,7 @@ export async function processConciergeMessage(params: {
         if (!args.confirmacaoExplicita) {
           return { sucesso: false, motivo: 'CONFIRMACAO_NECESSARIA', mensagem: 'Peça confirmação da nova data/horário antes.' };
         }
-        if (!phonesMatch(args.telefoneTitular, userPhone)) {
+        if (!phonesMatch(args.telefoneTitular || '', userPhone)) {
           return { sucesso: false, motivo: 'VERIFICACAO_FALHOU', mensagem: 'Telefone divergente do titular.' };
         }
 
@@ -822,12 +1027,12 @@ export async function processConciergeMessage(params: {
         if (!target) {
           return { sucesso: false, motivo: 'NAO_ENCONTRADO', mensagem: 'Nenhum agendamento futuro confirmado localizado.' };
         }
-        if (!target.clienteNome || !namesMatch(args.nomeTitular, target.clienteNome)) {
+        if (!target.clienteNome || !namesMatch(args.nomeTitular || '', target.clienteNome)) {
           return { sucesso: false, motivo: 'VERIFICACAO_FALHOU', mensagem: 'Nome divergente do cadastro do titular.' };
         }
 
-        const dateYmd = normalizeDateInput(args.novaData);
-        const timeHm = normalizeTimeInput(args.novoHorario);
+        const dateYmd = normalizeDateInput(args.novaData || '');
+        const timeHm = normalizeTimeInput(args.novoHorario || '');
         if (!dateYmd || !timeHm) {
           return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data ou horário inválidos.' };
         }
@@ -876,7 +1081,7 @@ export async function processConciergeMessage(params: {
             mensagem: 'Repita Serviço, Data e Hora e peça confirmação ("Sim/Confirmo") antes de cancelar.',
           };
         }
-        if (!phonesMatch(args.telefoneTitular, userPhone)) {
+        if (!phonesMatch(args.telefoneTitular || '', userPhone)) {
           return { sucesso: false, motivo: 'VERIFICACAO_FALHOU', mensagem: 'Telefone divergente do titular.' };
         }
 
@@ -890,7 +1095,7 @@ export async function processConciergeMessage(params: {
         if (!target) {
           return { sucesso: false, motivo: 'NAO_ENCONTRADO', mensagem: 'Nenhum agendamento futuro confirmado localizado.' };
         }
-        if (!target.clienteNome || !namesMatch(args.nomeTitular, target.clienteNome)) {
+        if (!target.clienteNome || !namesMatch(args.nomeTitular || '', target.clienteNome)) {
           return { sucesso: false, motivo: 'VERIFICACAO_FALHOU', mensagem: 'Nome divergente do cadastro do titular.' };
         }
 
@@ -985,9 +1190,7 @@ export async function processConciergeMessage(params: {
     }),
   };
 
-  const aiBudgetDeadline = Date.now() + OVERALL_AI_BUDGET_MS;
-
-  const runWithGemini = async (modelId: string) => {
+  const runWithGemini = async (modelId: string): Promise<string> => {
     const googleProvider = createGoogleGenerativeAI({ apiKey: geminiApiKey });
     const invoke = async (disableThinking: boolean) => {
       const result = await generateText({
@@ -995,7 +1198,7 @@ export async function processConciergeMessage(params: {
         system: systemPrompt,
         messages,
         tools,
-        maxSteps: 4,
+        maxSteps: GEMINI_MAX_STEPS, // Limitado a 3 para preservar RPM do plano gratuito
         maxRetries: 0,
         temperature: TEMPERATURE,
         maxTokens: MAX_TOKENS,
@@ -1004,8 +1207,11 @@ export async function processConciergeMessage(params: {
           ? { providerOptions: { google: { thinkingConfig: { thinkingBudget: 0, includeThoughts: false } } } }
           : {}),
       });
-      const text = result.text.trim();
-      if (!text) throw new Error(`Resposta vazia do modelo ${modelId}.`);
+      const text = cleanAssistantReply(result.text);
+      if (!text) {
+        if (completedActionSummary) return completedActionSummary;
+        throw new Error(`Resposta vazia do modelo ${modelId}.`);
+      }
       return text;
     };
 
@@ -1020,59 +1226,55 @@ export async function processConciergeMessage(params: {
     }
   };
 
-  const runWithGroq = async (modelId: string) => {
-    const remainingBudgetMs = aiBudgetDeadline - Date.now();
-    const callTimeoutMs = Math.min(GROQ_TIMEOUT_MS, Math.max(3000, remainingBudgetMs));
-    const groq = new Groq({ apiKey: groqApiKey, maxRetries: 0, timeout: callTimeoutMs });
-    const groqDeadlineAt = Date.now() + callTimeoutMs;
-    const groqMessages: ChatCompletionMessageParam[] = [
+  const runGroqWithTools = async (modelId: string): Promise<string> => {
+    const groqMessages: GroqChatMessage[] = [
       { role: 'system', content: systemPrompt },
       ...messages.map((m) => ({ role: m.role, content: m.content })),
     ];
 
-    for (let step = 0; step < 4; step++) {
-      const remainingMs = groqDeadlineAt - Date.now();
-      if (remainingMs <= 1000) throw new Error('Tempo limite atingido no fallback Groq.');
+    for (let step = 0; step < GROQ_MAX_TOOL_STEPS; step++) {
+      const completion = await callGroqChatCompletions({
+        apiKey: groqApiKey,
+        model: modelId,
+        messages: groqMessages,
+        tools: GROQ_TOOLS,
+        timeoutMs: GROQ_CALL_TIMEOUT_MS,
+      });
 
-      const completion = await groq.chat.completions.create(
-        {
-          model: modelId,
-          messages: groqMessages,
-          tools: GROQ_TOOLS,
-          tool_choice: 'auto',
-          temperature: TEMPERATURE,
-          max_tokens: MAX_TOKENS,
-        },
-        { signal: AbortSignal.timeout(remainingMs), timeout: remainingMs, maxRetries: 0 }
-      );
-
-      const choice = completion.choices[0]?.message;
+      const choice = completion.choices?.[0]?.message;
       if (!choice) throw new Error(`Resposta vazia do modelo Groq ${modelId}.`);
 
       if (!choice.tool_calls || choice.tool_calls.length === 0) {
-        const text = (choice.content || '').trim();
-        if (!text) throw new Error(`Texto vazio do modelo Groq ${modelId}.`);
+        const text = cleanAssistantReply(choice.content || '');
+        if (!text) {
+          if (completedActionSummary) return completedActionSummary;
+          throw new Error(`Texto vazio do modelo Groq ${modelId}.`);
+        }
         return text;
       }
 
       groqMessages.push({
         role: 'assistant',
-        content: choice.content || null,
+        content: choice.content ?? null,
         tool_calls: choice.tool_calls,
       });
 
       for (const call of choice.tool_calls) {
         const name = call.function?.name as keyof typeof handlers;
         const fn = handlers[name];
-        let output: unknown = { sucesso: false, motivo: 'FERRAMENTA_DESCONHECIDA', mensagem: 'Ferramenta desconhecida.' };
+        let output: unknown = {
+          sucesso: false,
+          motivo: 'FERRAMENTA_DESCONHECIDA',
+          mensagem: 'Ferramenta desconhecida.',
+        };
         if (fn) {
-          let parsedArgs: unknown = {};
+          let parsedArgs: Record<string, unknown> = {};
           try {
-            parsedArgs = JSON.parse(call.function.arguments || '{}');
+            parsedArgs = sanitizeToolArgs(JSON.parse(call.function.arguments || '{}'));
           } catch {
             parsedArgs = {};
           }
-          output = await (fn as (a: unknown) => Promise<unknown>)(parsedArgs);
+          output = await (fn as unknown as (a: Record<string, unknown>) => Promise<unknown>)(parsedArgs);
         }
         groqMessages.push({
           role: 'tool',
@@ -1082,47 +1284,120 @@ export async function processConciergeMessage(params: {
       }
     }
 
-    throw new Error(`Limite de passos atingido no fallback Groq ${modelId}.`);
+    if (completedActionSummary) return completedActionSummary;
+    throw new Error(`Limite de ${GROQ_MAX_TOOL_STEPS} passos atingido no fallback Groq (${modelId}).`);
   };
 
-  // 1. Google Gemini direto em gemini-3.8-flash; 429 pula direto para Groq Cloud
-  if (geminiApiKey) {
-    try {
-      return await runWithGemini(PRIMARY_MODEL);
-    } catch (primaryErr) {
-      console.error(`[DOROTHY] Erro no modelo Gemini ${PRIMARY_MODEL}:`, primaryErr);
-      if (completedActionSummary) return completedActionSummary;
+  const runGroqWithoutTools = async (modelId: string): Promise<string> => {
+    const fallbackPrompt = buildNoToolsFallbackPrompt({ catalog, userPhone, knownName, anchor });
+    const groqMessages: GroqChatMessage[] = [
+      { role: 'system', content: fallbackPrompt },
+      ...messages.map((m) => ({ role: m.role, content: m.content })),
+    ];
 
-      if (!isQuotaOrRateLimitError(primaryErr) && isModelNotFoundError(primaryErr)) {
-        const discoveredGemini = await discoverActiveGeminiFlashModels(geminiApiKey, DISCOVERY_TIMEOUT_MS);
-        for (const modelId of discoveredGemini) {
-          try {
-            console.info(`[DOROTHY] Tentando modelo Gemini alternativo: ${modelId}`);
-            return await runWithGemini(modelId);
-          } catch (fallbackErr) {
-            console.error(`[DOROTHY] Erro no modelo Gemini alternativo ${modelId}:`, fallbackErr);
-            if (completedActionSummary) return completedActionSummary;
-            if (isQuotaOrRateLimitError(fallbackErr)) break;
+    const completion = await callGroqChatCompletions({
+      apiKey: groqApiKey,
+      model: modelId,
+      messages: groqMessages,
+      timeoutMs: GROQ_CALL_TIMEOUT_MS,
+    });
+
+    const text = cleanAssistantReply(completion.choices?.[0]?.message?.content || '');
+    if (!text) throw new Error(`Texto vazio no fallback conversacional sem tools (${modelId}).`);
+    return text;
+  };
+
+  // -------------------------------------------------------------------------
+  // 1. Google Gemini (pula direto para Groq se estiver em cooldown de 429)
+  // -------------------------------------------------------------------------
+  const now = Date.now();
+  const geminiInRateLimitCooldown = Boolean(
+    modelCaches.geminiRateLimitedUntil && modelCaches.geminiRateLimitedUntil > now
+  );
+
+  if (geminiApiKey && !geminiInRateLimitCooldown) {
+    const primaryKnownMissing = Boolean(
+      modelCaches.primaryGeminiNotFoundUntil && modelCaches.primaryGeminiNotFoundUntil > now
+    );
+
+    if (!primaryKnownMissing) {
+      try {
+        return await runWithGemini(PRIMARY_MODEL);
+      } catch (primaryErr) {
+        console.error(`[DOROTHY] Erro no modelo Gemini ${PRIMARY_MODEL}:`, primaryErr);
+        if (completedActionSummary) return completedActionSummary;
+
+        if (isQuotaOrRateLimitError(primaryErr)) {
+          modelCaches.geminiRateLimitedUntil = Date.now() + GEMINI_RATE_LIMIT_COOLDOWN_MS;
+        } else if (isModelNotFoundError(primaryErr)) {
+          modelCaches.primaryGeminiNotFoundUntil = Date.now() + GEMINI_MODELS_CACHE_TTL_MS;
+        }
+      }
+    }
+
+    // Só tenta modelo Gemini descoberto se o primário deu 404 (e não 429/timeout)
+    const afterPrimaryRateLimited = Boolean(
+      modelCaches.geminiRateLimitedUntil && modelCaches.geminiRateLimitedUntil > Date.now()
+    );
+    const primaryIsMissing = Boolean(
+      modelCaches.primaryGeminiNotFoundUntil && modelCaches.primaryGeminiNotFoundUntil > Date.now()
+    );
+
+    if (!afterPrimaryRateLimited && primaryIsMissing) {
+      const discoveredGemini = await discoverActiveGeminiFlashModels(geminiApiKey);
+      for (const modelId of discoveredGemini) {
+        try {
+          console.info(`[DOROTHY] Tentando modelo Gemini alternativo: ${modelId}`);
+          return await runWithGemini(modelId);
+        } catch (fallbackErr) {
+          console.error(`[DOROTHY] Erro no modelo Gemini alternativo ${modelId}:`, fallbackErr);
+          if (completedActionSummary) return completedActionSummary;
+          if (isQuotaOrRateLimitError(fallbackErr)) {
+            modelCaches.geminiRateLimitedUntil = Date.now() + GEMINI_RATE_LIMIT_COOLDOWN_MS;
+            break;
           }
         }
       }
     }
   }
 
-  // 2. Fallback na Groq Cloud com filtro estrito e lista priorizada de LLMs com Tool Calling
+  // -------------------------------------------------------------------------
+  // 2. Fallback na Groq Cloud:
+  //    Fase 2A: Modelos priorizados COM tools (llama-3.3-70b-versatile, llama-4-scout...)
+  //    Fase 2B: Chamada conversacional simples SEM tools (garante zero mensagem de instabilidade)
+  // -------------------------------------------------------------------------
   if (groqApiKey) {
-    const groqCandidates = await discoverActiveGroqModels(groqApiKey, DISCOVERY_TIMEOUT_MS);
-    for (const groqModel of groqCandidates) {
-      if (aiBudgetDeadline - Date.now() <= 2000) break;
+    const groqCandidates = await discoverActiveGroqModels(groqApiKey);
+
+    // Fase 2A: Tool Calling nos principais modelos compatíveis (exclui compound que não aceita tools customizadas)
+    const toolCapableCandidates = groqCandidates
+      .filter((id) => !/compound/i.test(id))
+      .slice(0, GROQ_MAX_TOOL_CANDIDATES);
+
+    for (const groqModel of toolCapableCandidates) {
       try {
-        console.info(`[DOROTHY] Tentando fallback Groq: ${groqModel}`);
-        return await runWithGroq(groqModel);
-      } catch (err) {
-        console.error(`[DOROTHY] Erro no fallback Groq ${groqModel}:`, err);
+        console.info(`[DOROTHY] Tentando fallback Groq (com tools): ${groqModel}`);
+        return await runGroqWithTools(groqModel);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error('[DOROTHY GROQ ERROR]', `[with_tools:${groqModel}] ${message}`, error);
         if (completedActionSummary) return completedActionSummary;
+      }
+    }
+
+    // Fase 2B: Chamada conversacional simples SEM tools — continua coletando Nome, Telefone, Serviço e Data/Hora
+    for (const groqModel of groqCandidates) {
+      try {
+        console.info(`[DOROTHY] Tentando fallback Groq conversacional (sem tools): ${groqModel}`);
+        return await runGroqWithoutTools(groqModel);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error('[DOROTHY GROQ ERROR]', `[no_tools:${groqModel}] ${message}`, error);
       }
     }
   }
 
-  return `Olá${knownName ? `, ${knownName.split(' ')[0]}` : ''}! Aqui é a Dorothy, do ${STUDIO_CONFIG.name}. Tive uma instabilidade técnica agora; a Maria Aparecida vai responder você pessoalmente em instantes.`;
+  // Último recurso absoluto somente se TANTO o Google Gemini QUANTO toda a Groq Cloud estiverem 100% fora do ar
+  const greetingName = knownName ? `, ${knownName.split(' ')[0]}` : '';
+  return `Olá${greetingName}! Aqui é a Dorothy, do ${STUDIO_CONFIG.name}. Para agilizarmos seu atendimento, me confirme por gentileza seu nome completo, o procedimento desejado e o melhor dia e horário para você! ✨`;
 }
