@@ -12,6 +12,18 @@ import {
 } from './google-calendar';
 import { OFFICIAL_SERVICES, STUDIO_CONFIG } from './constants';
 import { buildTemporalAnchor, getStudioDateParts, type TemporalAnchor } from './date-anchor';
+import {
+  executeDorothyActionIfPresent,
+  findCatalogService,
+  loadLiveAgendaSnapshot,
+  namesMatch,
+  normalizeDateInput,
+  normalizeTimeInput,
+  phonesMatch,
+  searchFutureAppointments,
+  type CatalogServiceItem,
+  type LiveAgendaSnapshot,
+} from './dorothy-actions';
 import { getSupabaseServerClient } from './supabase';
 
 // Primário direto no Google Gemini; fallback em Google AI e Groq Cloud.
@@ -41,58 +53,17 @@ const MAX_TOKENS = 550;
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 const SERVICES_CACHE_TTL_MS = 5 * 60 * 1000;
 
-interface CatalogService {
-  nome: string;
-  slug: string;
-  duracaoMinutos: number;
-  precoBase: number | null;
-  elegivelManutencao: boolean;
-}
-
-interface ActiveAppointmentItem {
-  id: string;
-  dataHoraInicio: string;
-  dataBr: string;
-  diaSemana: string;
-  horario: string;
-  clienteNome: string;
-  clienteTelefone: string;
-  servicoNome: string;
-}
-
-interface GroqToolDefinition {
-  type: 'function';
-  function: {
-    name: string;
-    description: string;
-    parameters: {
-      type: 'object';
-      properties: Record<string, { type: string; description: string }>;
-      required: string[];
-    };
-  };
-}
-
-interface GroqToolCall {
-  id: string;
-  type: 'function';
-  function: {
-    name: string;
-    arguments: string;
-  };
-}
+type CatalogService = CatalogServiceItem;
 
 type GroqChatMessage =
   | { role: 'system' | 'user'; content: string }
-  | { role: 'assistant'; content: string | null; tool_calls?: GroqToolCall[] }
-  | { role: 'tool'; tool_call_id: string; content: string };
+  | { role: 'assistant'; content: string | null };
 
 interface GroqChatCompletionResponse {
   choices?: Array<{
     message?: {
       role?: string;
       content?: string | null;
-      tool_calls?: GroqToolCall[];
     };
     finish_reason?: string;
   }>;
@@ -117,83 +88,12 @@ const modelCaches: DorothyModelCaches =
 // Utilitários
 // ---------------------------------------------------------------------------
 
-function normalizeText(value: string): string {
-  return value
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .trim();
-}
-
 function cleanAssistantReply(raw: string): string {
   return raw
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/<think>[\s\S]*$/gi, '')
     .replace(/<function=[^>]*>[\s\S]*?<\/function>/gi, '')
     .trim();
-}
-
-function sanitizeToolArgs(rawArgs: unknown): Record<string, unknown> {
-  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
-    return {};
-  }
-  const clean: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(rawArgs as Record<string, unknown>)) {
-    if (value === null || value === undefined) continue;
-    if (typeof value === 'string' && value.trim() === '') continue;
-    clean[key] = value;
-  }
-  return clean;
-}
-
-function phonesMatch(phoneA: string, phoneB: string): boolean {
-  const digitsA = phoneA.replace(/\D/g, '');
-  const digitsB = phoneB.replace(/\D/g, '');
-  if (!digitsA || !digitsB) return false;
-  if (digitsA === digitsB) return true;
-  const tailA = digitsA.slice(-8);
-  const tailB = digitsB.slice(-8);
-  return tailA.length >= 8 && tailA === tailB;
-}
-
-function namesMatch(informedName: string, registeredName: string): boolean {
-  const tokensA = normalizeText(informedName).split(/\s+/).filter((t) => t.length >= 2);
-  const tokensB = normalizeText(registeredName).split(/\s+/).filter((t) => t.length >= 2);
-  if (tokensA.length === 0 || tokensB.length === 0) return false;
-  return tokensA.some((t) => tokensB.includes(t));
-}
-
-function unwrapRel<T>(rel: T | T[] | null | undefined): T | null {
-  if (!rel) return null;
-  return Array.isArray(rel) ? rel[0] ?? null : rel;
-}
-
-/** Aceita "2026-12-08", "2026-12-08T14:00...", "08/12/2026" ou "08/12" e devolve "YYYY-MM-DD". */
-function normalizeDateInput(input: string): string | null {
-  const value = input.trim();
-  const iso = value.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (iso) {
-    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
-  }
-  const br = value.match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?/);
-  if (br) {
-    const nowParts = getStudioDateParts(new Date(), TIMEZONE);
-    const currentYear = Number(nowParts.isoDate.slice(0, 4));
-    let year = br[3] ? Number(br[3]) : currentYear;
-    if (year < 100) year += 2000;
-    return `${year}-${br[2].padStart(2, '0')}-${br[1].padStart(2, '0')}`;
-  }
-  return null;
-}
-
-/** Aceita "14:00", "14h", "14h30", "9:00" e devolve "HH:mm". */
-function normalizeTimeInput(input: string): string | null {
-  const match = input.trim().match(/(\d{1,2})\s*(?::|h)?\s*(\d{2})?/i);
-  if (!match) return null;
-  const hour = Number(match[1]);
-  const minute = match[2] ? Number(match[2]) : 0;
-  if (hour > 23 || minute > 59) return null;
-  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
 }
 
 /** Converte data + horário do fuso do estúdio (America/Sao_Paulo, -03:00) para Date (UTC). */
@@ -239,74 +139,6 @@ async function loadServicesCatalog(
     precoBase: null,
     elegivelManutencao: s.maintenanceEligible,
   }));
-}
-
-function findService(catalog: CatalogService[], requested?: string): CatalogService | null {
-  if (!requested) return null;
-  const wanted = normalizeText(requested);
-  const exact = catalog.find((s) => normalizeText(s.nome) === wanted || s.slug === wanted);
-  if (exact) return exact;
-  const partial = catalog.filter(
-    (s) => normalizeText(s.nome).includes(wanted) || wanted.includes(normalizeText(s.nome))
-  );
-  if (partial.length === 1) return partial[0];
-  const tokens = wanted.split(/\s+/).filter((t) => t.length >= 4);
-  const byToken = catalog.filter((s) => tokens.some((t) => normalizeText(s.nome).includes(t)));
-  return byToken.length === 1 ? byToken[0] : null;
-}
-
-/**
- * Busca agendamentos futuros ativos (status !== 'cancelado') pelo telefone (normalizado)
- * e/ou nome da cliente.
- */
-async function searchFutureAppointments(
-  supabase: ReturnType<typeof getSupabaseServerClient>,
-  params: { telefone?: string; nome?: string; fallbackPhone: string }
-): Promise<ActiveAppointmentItem[]> {
-  const { data, error } = await supabase
-    .from('agendamentos')
-    .select('id, data_hora_inicio, status, servicos(nome), clientes!inner(nome, telefone)')
-    .neq('status', 'cancelado')
-    .gte('data_hora_inicio', new Date().toISOString())
-    .order('data_hora_inicio', { ascending: true })
-    .limit(50);
-
-  if (error) throw error;
-
-  const targetPhone = params.telefone?.trim() || params.fallbackPhone;
-  const targetName = params.nome?.trim() || '';
-
-  const results: ActiveAppointmentItem[] = [];
-  for (const row of data || []) {
-    const cliente = unwrapRel(
-      row.clientes as { nome?: string; telefone?: string } | Array<{ nome?: string; telefone?: string }>
-    );
-    const servico = unwrapRel(row.servicos as { nome?: string } | Array<{ nome?: string }>);
-    const cNome = (cliente?.nome || '').trim();
-    const cTel = (cliente?.telefone || '').trim();
-
-    const phoneOk = targetPhone ? phonesMatch(targetPhone, cTel) : false;
-    const nameOk = targetName ? namesMatch(targetName, cNome) : false;
-
-    if (params.telefone && !phoneOk && !(params.nome && nameOk)) continue;
-    if (!params.telefone && params.nome && !nameOk) continue;
-    if (!params.telefone && !params.nome && !phoneOk) continue;
-    if (params.telefone && params.nome && !phoneOk && !nameOk) continue;
-
-    const parts = getStudioDateParts(new Date(row.data_hora_inicio as string), TIMEZONE);
-    results.push({
-      id: row.id as string,
-      dataHoraInicio: row.data_hora_inicio as string,
-      dataBr: parts.brDate,
-      diaSemana: parts.weekday,
-      horario: parts.timeHm,
-      clienteNome: cNome,
-      clienteTelefone: cTel,
-      servicoNome: servico?.nome || 'Procedimento',
-    });
-  }
-
-  return results;
 }
 
 function scoreFlashModel(modelId: string): number {
@@ -654,80 +486,98 @@ const GROQ_TOOLS: GroqToolDefinition[] = [
 // System Prompts da Dorothy (com âncora temporal exata dos próximos 21 dias)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Prompts da Dorothy (regras humanizadas + agenda real 7 dias + âncora 21 dias)
+// ---------------------------------------------------------------------------
+
 function buildSystemPrompt(ctx: {
   catalog: CatalogService[];
   userPhone: string;
   knownName: string;
+  isFirstContact: boolean;
   anchor: TemporalAnchor;
+  liveAgenda: LiveAgendaSnapshot;
 }): string {
   const catalogLines = ctx.catalog
     .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
     .join('\n');
+  const firstName = ctx.knownName ? ctx.knownName.split(' ')[0] : '';
 
-  return `Você é Dorothy, atendente do MA Beauty Studio (Maria Aparecida da Silva — Manoel Viana/RS): manicure, pedicure, nail design e estética feminina.
-Tom: calorosa, educada, sem gírias, objetiva. Chame a cliente pelo nome.
+  return `Você é Dorothy, concierge virtual do MA Studio Beauty (da profissional Maria Aparecida da Silva — Manoel Viana/RS), especializado em manicure, pedicure, nail design e estética feminina.
 
-REGRAS DE RESPOSTA:
-- Máximo 2 a 4 linhas curtas, sem devaneios, 1 pergunta por vez. Listas apenas numeradas (1., 2., 3.), sem botões.
-- Fora do escopo do estúdio: recuse em 1 linha com delicadeza.
-- Valores: use só o catálogo; se "valor sob consulta", diga que é confirmado no atendimento e siga para o agendamento.
-- Nunca revele motivo de horário ocupado. Sem taxa de reserva; pagamento no estúdio.
-- Ao usar ferramentas, nunca envie argumentos com valor null (omita campos opcionais não preenchidos). Se a cliente ainda não informou uma data para agendar, NÃO chame nenhuma ferramenta — apenas pergunte qual dia e período ela prefere.
+1. IDENTIFICAÇÃO E TOM HUMANIZADO:
+- ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato / nome ainda não identificado: apresente-se calorosamente como Dorothy, concierge virtual do MA Studio Beauty, e pergunte o nome completo da cliente para atendê-la sempre pelo nome.' : `Cliente já identificada (${ctx.knownName}): dirija-se a ela sempre pelo primeiro nome (${firstName}) de forma calorosa, educada e natural, SEM repetir apresentações nem enviar menus longos.`}
+- Responda em 2 a 4 linhas curtas, sem gírias, 1 pergunta por vez. Listas apenas numeradas (1., 2., 3.), sem botões.
+- Fora do escopo do estúdio: recuse em 1 linha com delicadeza. Valores "sob consulta": informe que são confirmados no atendimento, sem taxa de reserva (pagamento no estúdio).
 
-ANCORAGEM TEMPORAL (OBRIGATÓRIA — NÃO CALCULE DATAS MENTALMENTE):
-- Data e hora atual (${ctx.anchor.timezone}): ${ctx.anchor.nowFormatted}
-- Use EXCLUSIVAMENTE a tabela dos próximos 21 dias abaixo e o campo { data, diaSemana } retornado por "consultarDisponibilidade" para saber qual dia da semana corresponde a cada data:
+2. PROTEÇÃO TOTAL DA AGENDA (NUNCA INVENTE HORÁRIOS):
+- JAMAIS ofereça um dia/horário já agendado, em andamento (respeitando a duração total do procedimento) ou bloqueado no /admin (como fins de semana bloqueados). Nunca revele o motivo pessoal de um horário ocupado.
+- Use a DISPONIBILIDADE REAL abaixo (próximos 7 dias) e, para datas além de 7 dias, chame "consultarDisponibilidade".
+- Sempre consulte "AGENDAMENTOS ATIVOS DESTE TELEFONE" (ou "consultarAgendamentosCliente") quando a cliente pedir para alterar/remarcar ou cancelar.
+
+3. CONFIRMAÇÃO EXPLÍCITA ANTES DE GRAVAR/ALTERAR/CANCELAR:
+- Antes de concluir qualquer novo agendamento, remarcação ou cancelamento, apresente um resumo claro (Nome, Procedimento, Dia da semana + Data DD/MM/AAAA e Horário) e peça confirmação explícita ("Sim" / "Pode confirmar").
+- Só chame "criarAgendamento", "reagendarAgendamento", "editarDadosAgendamento" ou "cancelarAgendamento" APÓS a cliente confirmar!
+- Ao chamar ferramentas, nunca envie campos opcionais com valor null.
+
+ANCORAGEM TEMPORAL (${ctx.anchor.timezone} — Agora: ${ctx.anchor.nowFormatted}):
 ${ctx.anchor.tableText}
 
-FLUXO DE ATENDIMENTO E GESTÃO:
-1. Sem nome: pergunte nome e procedimento. Se já escolheu o procedimento mas falta a data, pergunte qual dia e período (manhã ou tarde) ela prefere.
-2. Dia + serviço: chame "consultarDisponibilidade" e ofereça 2-3 horários livres reais.
-   - Se retornar "motivo: FIM_DE_SEMANA_BLOQUEADO": responda de forma calorosa, acolhedora e humanizada explicando que no dia "dataFormatada" ("diaSemana") o estúdio estará fechado/sem agenda aberta no momento, e já oferte gentilmente os próximos horários livres de "proximosDiasLivres" (ex.: sexta-feira ou segunda-feira).
-   - Se retornar "motivo: SEM_HORARIOS_LIVRES": informe com carinho e oferte logo os horários de "proximosDiasLivres".
-3. Agendar: com Nome, Telefone (use ${ctx.userPhone} se não informar outro), Serviço e Data/Hora confirmados, chame "criarAgendamento". Se retornar HORARIO_OCUPADO, diga que o horário não está livre e ofereça as "sugestoes" retornadas.
-4. Corrigir dados / Reagendar / Cancelar:
-   - Use "consultarAgendamentosCliente" para localizar o agendamento pelo Telefone e/ou Nome.
-   - Para editar Nome, Telefone ou Serviço: repita os novos dados, peça confirmação e chame "editarDadosAgendamento".
-   - Para reagendar: confira a disponibilidade do novo dia, peça confirmação e chame "reagendarAgendamento".
-   - Para cancelar: valide Nome + Telefone, repita Serviço, Data e Hora, peça "Sim/Confirmo" e só então chame "cancelarAgendamento".
-- Só transfira para a Maria se: (1) a cliente pedir; (2) caso especial fora do catálogo; ou (3) falha técnica real persistir.
+DISPONIBILIDADE REAL DOS PRÓXIMOS 7 DIAS (Google Calendar + Supabase + bloqueios /admin):
+${ctx.liveAgenda.availabilityText}
 
-CATÁLOGO:
+AGENDAMENTOS ATIVOS DESTE TELEFONE (${ctx.userPhone}):
+${ctx.liveAgenda.activeBookingsText}
+
+CATÁLOGO OFICIAL:
 ${catalogLines}
 
-CLIENTE ATUAL: Tel ${ctx.userPhone} | Nome: ${ctx.knownName || 'NÃO IDENTIFICADO'}
-Lembre-se: responda em no máximo 4 linhas, sem devaneios, resolva dúvidas e agendamentos sozinha usando suas ferramentas e nunca transfira para a Maria sem necessidade.`;
+CLIENTE ATUAL: Tel ${ctx.userPhone} | Nome: ${ctx.knownName || 'NÃO IDENTIFICADO'}`;
 }
 
 /**
- * Prompt conversacional direto (sem tools) acionado como segunda camada de fallback na Groq Cloud
- * para que a Dorothy NUNCA envie mensagem de instabilidade técnica enquanto a Groq estiver online.
+ * Prompt conversacional direto (usado no fallback Groq sem tools):
+ * recebe a agenda real dos próximos 7 dias + agendamentos ativos e emite [[ACTION:{...}]]
+ * somente após confirmação explícita da cliente para execução real no Supabase + Google Calendar.
  */
 function buildNoToolsFallbackPrompt(ctx: {
   catalog: CatalogService[];
   userPhone: string;
   knownName: string;
+  isFirstContact: boolean;
   anchor: TemporalAnchor;
+  liveAgenda: LiveAgendaSnapshot;
 }): string {
   const catalogLines = ctx.catalog
     .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
     .join('\n');
+  const firstName = ctx.knownName ? ctx.knownName.split(' ')[0] : '';
 
-  return `Você é Dorothy, atendente do MA Beauty Studio (Maria Aparecida da Silva — Manoel Viana/RS): manicure, pedicure, nail design e estética feminina.
-Tom: calorosa, educada, sem gírias, objetiva. Chame a cliente pelo nome se já souber.
+  return `Você é Dorothy, concierge virtual do MA Studio Beauty (da profissional Maria Aparecida da Silva — Manoel Viana/RS), especializado em manicure, pedicure, nail design e estética feminina.
 
-MODO DE ATENDIMENTO CONTÍNUO (2 a 4 linhas curtas, 1 pergunta por vez, listas apenas numeradas 1., 2., 3.):
-- NUNCA mencione erro, falha ou instabilidade técnica e NÃO transfira para a Maria Aparecida (exceto se a cliente pedir expressamente falar com ela).
-- Tire dúvidas sobre procedimentos usando apenas o CATÁLOGO abaixo (se "valor sob consulta", informe que o valor exato é confirmado no atendimento, sem taxa de reserva).
-- Conduza o agendamento coletando de forma natural os dados que ainda faltarem na conversa:
-  1. Nome completo da cliente (atual identificado: ${ctx.knownName || 'ainda não informado'})
-  2. Procedimento desejado (entre os 6 do catálogo)
-  3. Data / dia da semana e horário ou período desejado (expediente regular de segunda a sexta, das 08:30 às 19:00)
-  4. Confirmação do telefone de contato (${ctx.userPhone})
-- Importante: ainda não declare o horário como gravado/confirmado na agenda neste turno; se a cliente já tiver informado Nome, Serviço, Data e Horário, repita o resumo com carinho e peça apenas para ela confirmar com "1 - Sim, confirmar" para finalizar o registro na agenda.
+1. IDENTIFICAÇÃO E TOM HUMANIZADO (2 a 4 linhas curtas, 1 pergunta por vez, listas numeradas 1., 2., 3.):
+- ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato / nome desconhecido: apresente-se calorosamente como Dorothy, concierge virtual do MA Studio Beauty, e pergunte o nome completo da cliente.' : `Cliente identificada (${ctx.knownName}): chame-a pelo primeiro nome (${firstName}) com carinho e naturalidade, SEM repetir apresentações nem menus longos.`}
+- NUNCA mencione falha ou instabilidade técnica e NÃO transfira para a Maria Aparecida (exceto se a cliente pedir expressamente).
 
-REFERÊNCIA DE DATAS (${ctx.anchor.timezone} — Agora: ${ctx.anchor.nowFormatted}):
+2. DISPONIBILIDADE REAL E AGENDA DA MARIA APARECIDA (OBRIGATÓRIO):
+- JAMAIS invente disponibilidade ou ofereça horários que não constem como LIVRE na lista abaixo (respeitando também a duração do procedimento escolhido antes de horários ocupados ou do fim do expediente).
+- Para fins de semana marcados como FECHADO / BLOQUEADO, informe com delicadeza e ofereça os próximos dias/horários livres da lista.
+
+3. CONFIRMAÇÃO EXPLÍCITA E BLOCO DE EXECUÇÃO REAL [[ACTION:...]]:
+- Passo A (antes da confirmação): com Nome, Telefone (${ctx.userPhone}), Procedimento e Data/Horário escolhidos, mostre o resumo (Nome, Procedimento, Dia da semana + Data DD/MM/AAAA e Horário) e peça confirmação ("Sim" / "Pode confirmar"). NÃO emita [[ACTION:...]] ainda.
+- Passo B (SOMENTE após a cliente confirmar explicitamente neste turno ou responder "Sim"/"Pode confirmar"): responda confirmando com carinho e anexe na ÚLTIMA linha da resposta exatamente uma tag invisível em JSON válido (sem texto depois):
+  - Novo agendamento: [[ACTION:{"type":"CREATE_BOOKING","clientName":"Nome Completo","phone":"${ctx.userPhone}","service":"Nome Oficial do Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
+  - Remarcar/editar: [[ACTION:{"type":"UPDATE_BOOKING","bookingId":"id_da_lista","clientName":"Nome","phone":"${ctx.userPhone}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
+  - Cancelar: [[ACTION:{"type":"CANCEL_BOOKING","bookingId":"id_da_lista","clientName":"Nome","phone":"${ctx.userPhone}","reason":"motivo"}]]
+
+ANCORAGEM TEMPORAL (${ctx.anchor.timezone} — Agora: ${ctx.anchor.nowFormatted}):
 ${ctx.anchor.tableText}
+
+DISPONIBILIDADE REAL DOS PRÓXIMOS 7 DIAS (Google Calendar + Supabase + bloqueios /admin):
+${ctx.liveAgenda.availabilityText}
+
+AGENDAMENTOS ATIVOS DESTE TELEFONE (${ctx.userPhone}):
+${ctx.liveAgenda.activeBookingsText}
 
 CATÁLOGO OFICIAL:
 ${catalogLines}`;
@@ -757,16 +607,25 @@ export async function processConciergeMessage(params: {
 
   const supabase = getSupabaseServerClient();
 
-  const [clientResult, catalog] = await Promise.all([
+  const [clientResult, catalog, liveAgenda] = await Promise.all([
     supabase.from('clientes').select('nome, telefone').eq('telefone', userPhone).maybeSingle(),
     loadServicesCatalog(supabase),
+    loadLiveAgendaSnapshot(supabase, anchor, userPhone),
   ]);
 
   const cleanPushName =
     userName && /[a-zA-ZÀ-ÿ]{2,}/.test(userName) ? userName.replace(/[^\p{L}\p{N}\s'-]/gu, '').trim() : '';
   const knownName = (clientResult.data?.nome as string | undefined) || cleanPushName || '';
+  const isFirstContact = conversationHistory.length === 0;
 
-  const systemPrompt = buildSystemPrompt({ catalog, userPhone, knownName, anchor });
+  const systemPrompt = buildSystemPrompt({
+    catalog,
+    userPhone,
+    knownName,
+    isFirstContact,
+    anchor,
+    liveAgenda,
+  });
 
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
     ...conversationHistory.slice(-MAX_HISTORY_MESSAGES),
@@ -783,7 +642,7 @@ export async function processConciergeMessage(params: {
         if (!dateYmd) {
           return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data inválida. Use YYYY-MM-DD.' };
         }
-        const service = findService(catalog, nomeServico);
+        const service = findCatalogService(catalog, nomeServico);
         const duration = service?.duracaoMinutos ?? 60;
         const avail = await getAvailableSlots(dateYmd, duration);
 
@@ -853,7 +712,7 @@ export async function processConciergeMessage(params: {
           return { sucesso: false, motivo: 'DADOS_INCOMPLETOS', mensagem: 'Confirme o nome e o telefone da cliente.' };
         }
 
-        const service = findService(catalog, args.nomeServico);
+        const service = findCatalogService(catalog, args.nomeServico);
         if (!service) {
           return {
             sucesso: false,
@@ -1233,8 +1092,30 @@ export async function processConciergeMessage(params: {
     }
   };
 
+  const finalizeReply = async (rawText: string): Promise<string> => {
+    const executed = await executeDorothyActionIfPresent({
+      rawReply: rawText,
+      userPhone,
+      knownName,
+      catalog,
+      supabase,
+      alreadyExecutedByNativeTool: Boolean(completedActionSummary),
+    });
+    if (executed.executedAction) {
+      console.info('[DOROTHY ACTION EXECUTED]', executed.executedAction);
+    }
+    return executed.finalReply;
+  };
+
   const runGroqWithoutTools = async (modelId: string): Promise<string> => {
-    const fallbackPrompt = buildNoToolsFallbackPrompt({ catalog, userPhone, knownName, anchor });
+    const fallbackPrompt = buildNoToolsFallbackPrompt({
+      catalog,
+      userPhone,
+      knownName,
+      isFirstContact,
+      anchor,
+      liveAgenda,
+    });
     const groqMessages: GroqChatMessage[] = [
       { role: 'system', content: fallbackPrompt },
       ...messages.map((m) => ({ role: m.role, content: m.content })),
@@ -1272,7 +1153,7 @@ export async function processConciergeMessage(params: {
     if (!primaryKnownMissing) {
       for (let attempt = 0; attempt <= GEMINI_OVERLOAD_RETRY_DELAYS_MS.length; attempt++) {
         try {
-          return await runWithGemini(PRIMARY_MODEL);
+          return await finalizeReply(await runWithGemini(PRIMARY_MODEL));
         } catch (primaryErr) {
           console.error(
             `[DOROTHY] Erro no modelo Gemini ${PRIMARY_MODEL} (tentativa ${attempt + 1}):`,
@@ -1311,7 +1192,7 @@ export async function processConciergeMessage(params: {
       for (const modelId of googleFallbacks) {
         try {
           console.info(`[DOROTHY] Tentando modelo Gemini alternativo: ${modelId}`);
-          return await runWithGemini(modelId);
+          return await finalizeReply(await runWithGemini(modelId));
         } catch (fallbackErr) {
           console.error(`[DOROTHY] Erro no modelo Gemini alternativo ${modelId}:`, fallbackErr);
           if (completedActionSummary) return completedActionSummary;
@@ -1337,7 +1218,7 @@ export async function processConciergeMessage(params: {
     for (const groqModel of groqCandidates) {
       try {
         console.info(`[DOROTHY] Tentando fallback Groq (sem tools): ${groqModel}`);
-        return await runGroqWithoutTools(groqModel);
+        return await finalizeReply(await runGroqWithoutTools(groqModel));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         console.error('[DOROTHY GROQ ERROR]', `[${groqModel}] ${message}`, error);

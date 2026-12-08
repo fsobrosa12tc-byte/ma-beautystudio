@@ -104,7 +104,7 @@ export const STUDIO_CONFIG = {
   address: "Rua Marcírio Ventura de Matos, 750 - Centro, Manoel Viana - RS, 97640-000",
   googleMapsUrl: "https://maps.app.goo.gl/d9cGdFCcJSsdNcxF8",
   googleReviewUrl: "https://g.page/r/CbJ40kF5vfthEBM/review",
-  whatsappNumber: process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || "555584696444",
+  whatsappNumber: process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || "5555999289056",
   scheduleHours: {
     start: 8, // 08:30 padrão (configurável no painel /admin)
     startMinute: 30,
