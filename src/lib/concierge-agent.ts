@@ -22,8 +22,8 @@ const GEMINI_MAX_STEPS = 3; // Limite estrito para evitar estouro de RPM (429) n
 const GROQ_EXCLUDED_REGEX = /whisper|tts|orpheus|guard|embed|distil/i;
 const GROQ_DEFAULT_FALLBACK_MODELS = [
   'llama-3.3-70b-versatile',
-  'meta-llama/llama-4-scout-17b-16e-instruct',
   'llama-3.1-8b-instant',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
 ] as const;
 const GROQ_MODELS_CACHE_TTL_MS = 10 * 60 * 1000; // Cache de 10 minutos em memória
 const GEMINI_MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -365,21 +365,22 @@ async function discoverActiveGeminiFlashModels(apiKey: string): Promise<string[]
 function rankGroqConversationalModel(id: string): number {
   const lower = id.toLowerCase();
   if (lower === 'llama-3.3-70b-versatile') return 0;
-  if (lower === 'meta-llama/llama-4-scout-17b-16e-instruct') return 1;
+  if (lower === 'llama-3.1-8b-instant') return 1;
   if (lower.includes('llama-3.3-70b')) return 2;
-  if (lower.includes('llama-4-scout')) return 3;
-  if (lower.includes('llama-4')) return 4;
-  if (lower === 'llama-3.1-8b-instant' || lower.includes('llama-3.1-8b')) return 5;
-  if (lower.includes('llama')) return 6;
-  if (lower.includes('qwen')) return 7;
-  if (lower.includes('compound') || lower.includes('gpt-oss')) return 9;
-  return 8;
+  if (lower.includes('llama-3.1-8b')) return 3;
+  if (lower === 'meta-llama/llama-4-scout-17b-16e-instruct') return 4;
+  if (lower.includes('llama-4-scout')) return 5;
+  if (lower.includes('llama-4')) return 6;
+  if (lower.includes('llama')) return 7;
+  if (lower.includes('qwen')) return 8;
+  if (lower.includes('compound') || lower.includes('gpt-oss')) return 10;
+  return 9;
 }
 
 /**
  * Consulta GET https://api.groq.com/openai/v1/models com cache em memória de 10 minutos,
  * filtrando apenas modelos conversacionais ativos (excluindo whisper, tts, orpheus, guard, embed, distil)
- * e priorizando llama-3.3-70b-versatile e meta-llama/llama-4-scout-17b-16e-instruct.
+ * e priorizando llama-3.3-70b-versatile e llama-3.1-8b-instant.
  */
 async function discoverActiveGroqModels(groqApiKey: string): Promise<string[]> {
   if (

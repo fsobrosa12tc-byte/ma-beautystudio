@@ -129,7 +129,7 @@ export async function POST(req: NextRequest) {
 
     // TRAVA 3 (Idempotência Síncrona em Memória - TTL 5 min): bloqueia duplicatas concorrentes antes de qualquer await
     if (messageId && !claimInMemoryMessageId(messageId)) {
-      return NextResponse.json({ duplicated: true, source: 'memory' }, { status: 200 });
+      return NextResponse.json({ ok: true, duplicated: true, source: 'memory' }, { status: 200 });
     }
 
     // 2. Carrega sessão atual para checar Human Handoff e idempotência persistida no Supabase
@@ -146,10 +146,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Idempotência persistida no Supabase contra retentativas após reinício de container
+    // Idempotência persistida no Supabase contra retentativas e múltiplas instâncias serverless na Vercel
     const isNewMessage = await claimMessageIdInSession(supabase, userPhone, messageId, initialSession);
     if (!isNewMessage) {
-      return NextResponse.json({ duplicated: true, source: 'supabase' }, { status: 200 });
+      return NextResponse.json({ ok: true, duplicated: true, source: 'supabase' }, { status: 200 });
     }
 
     // 3. Extração da mensagem do usuário (Texto ou Áudio via Groq Whisper-large-v3)
