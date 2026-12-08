@@ -19,7 +19,7 @@ const PRIMARY_MODEL = 'gemini-3.8-flash';
 const DEFAULT_GEMINI_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash'] as const;
 const GEMINI_MAX_STEPS = 3; // Limite estrito para evitar estouro de RPM (429) no plano gratuito
 
-const GROQ_EXCLUDED_REGEX = /whisper|tts|orpheus|guard|embed|distil/i;
+const GROQ_EXCLUDED_REGEX = /whisper|tts|orpheus|guard|embed|distil|qwen|gpt-oss/i;
 const GROQ_DEFAULT_FALLBACK_MODELS = [
   'llama-3.3-70b-versatile',
   'llama-3.1-8b-instant',
@@ -372,9 +372,8 @@ function rankGroqConversationalModel(id: string): number {
   if (lower.includes('llama-4-scout')) return 5;
   if (lower.includes('llama-4')) return 6;
   if (lower.includes('llama')) return 7;
-  if (lower.includes('qwen')) return 8;
-  if (lower.includes('compound') || lower.includes('gpt-oss')) return 10;
-  return 9;
+  if (lower.includes('compound')) return 9;
+  return 8;
 }
 
 /**
@@ -437,13 +436,14 @@ async function callGroqChatCompletions(params: {
   model: string;
   messages: GroqChatMessage[];
   tools?: GroqToolDefinition[];
+  maxTokens?: number;
   timeoutMs?: number;
 }): Promise<GroqChatCompletionResponse> {
   const body: Record<string, unknown> = {
     model: params.model,
     messages: params.messages,
     temperature: TEMPERATURE,
-    max_tokens: MAX_TOKENS,
+    max_tokens: params.maxTokens ?? MAX_TOKENS,
   };
 
   if (params.tools && params.tools.length > 0) {
@@ -1300,6 +1300,7 @@ export async function processConciergeMessage(params: {
       apiKey: groqApiKey,
       model: modelId,
       messages: groqMessages,
+      maxTokens: 300,
       timeoutMs: GROQ_CALL_TIMEOUT_MS,
     });
 
