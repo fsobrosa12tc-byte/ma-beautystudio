@@ -152,21 +152,53 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, duplicated: true, source: 'supabase' }, { status: 200 });
     }
 
-    // 3. Extração da mensagem do usuário (Texto ou Áudio via Groq Whisper-large-v3)
+    // 3. Extração da mensagem do usuário (Texto ou Áudio via Groq Whisper-large-v3-turbo + fallback Gemini)
     let userText = '';
     const message = data.message;
-    if (!message) {
+    const isAudioMessage = Boolean(
+      message?.audioMessage ||
+        message?.pttMessage ||
+        data?.messageType === 'audioMessage' ||
+        data?.messageType === 'pttMessage'
+    );
+
+    if (!message && !isAudioMessage) {
       return NextResponse.json({ ignored: true, reason: 'Mensagem vazia' }, { status: 200 });
     }
 
-    if (message.conversation) {
+    if (message?.conversation) {
       userText = message.conversation;
-    } else if (message.extendedTextMessage?.text) {
+    } else if (message?.extendedTextMessage?.text) {
       userText = message.extendedTextMessage.text;
-    } else if (message.audioMessage) {
-      const audioBuffer = await fetchAudioBase64(data.key.id);
+    } else if (isAudioMessage) {
+      const inlineBase64 =
+        typeof body?.data?.message?.base64 === 'string'
+          ? body.data.message.base64
+          : typeof body?.data?.base64 === 'string'
+            ? body.data.base64
+            : '';
+
+      let audioBuffer: Buffer | null = null;
+      if (inlineBase64.trim()) {
+        const cleanBase64 = inlineBase64.replace(/^data:[^;]+;base64,/i, '').trim();
+        if (cleanBase64) {
+          audioBuffer = Buffer.from(cleanBase64, 'base64');
+        }
+      }
+
+      if (!audioBuffer) {
+        audioBuffer = await fetchAudioBase64(data.key);
+      }
+
       if (audioBuffer) {
-        userText = await transcribeAudioWithWhisper(audioBuffer);
+        userText = await transcribeAudioWithWhisper(audioBuffer, 'audio.ogg');
+      }
+
+      if (!userText.trim()) {
+        const fallbackAudioReply =
+          'Olá! Não consegui ouvir o seu áudio direitinho por aqui. Pode escrever por mensagem o que você gostaria de agendar? 💕';
+        await sendWhatsAppMessage(userPhone, fallbackAudioReply, { delayMs: EVOLUTION_REPLY_DELAY_MS });
+        return NextResponse.json({ ok: true, audioFallback: true }, { status: 200 });
       }
     }
 

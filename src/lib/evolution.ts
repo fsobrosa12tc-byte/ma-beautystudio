@@ -82,9 +82,10 @@ export async function sendWhatsAppMessage(
 /**
  * Obtém o buffer de áudio em base64 vindo de mensagem de áudio da Evolution API
  */
-export async function fetchAudioBase64(messageKeyId: string): Promise<Buffer | null> {
+export async function fetchAudioBase64(messageKey: Record<string, unknown> | string): Promise<Buffer | null> {
   try {
     const { baseUrl, apiKey, instance } = getEvolutionConfig();
+    const keyPayload = typeof messageKey === 'string' ? { id: messageKey } : messageKey;
     const response = await fetch(`${baseUrl}/chat/getBase64FromMediaMessage/${encodeURIComponent(instance)}`, {
       method: 'POST',
       headers: {
@@ -93,13 +94,11 @@ export async function fetchAudioBase64(messageKeyId: string): Promise<Buffer | n
       },
       body: JSON.stringify({
         message: {
-          key: {
-            id: messageKeyId,
-          },
+          key: keyPayload,
         },
         convertToMp4: false,
       }),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(10000),
     });
 
     if (!response.ok) {
@@ -109,10 +108,11 @@ export async function fetchAudioBase64(messageKeyId: string): Promise<Buffer | n
 
     const json = await response.json();
     const base64Data = json.base64 || json.data;
-    if (!base64Data) return null;
+    if (!base64Data || typeof base64Data !== 'string') return null;
 
     // Remove prefixo data:audio/...;base64, se houver
-    const cleanBase64 = base64Data.replace(/^data:audio\/\w+;base64,/, '');
+    const cleanBase64 = base64Data.replace(/^data:[^;]+;base64,/i, '').trim();
+    if (!cleanBase64) return null;
     return Buffer.from(cleanBase64, 'base64');
   } catch (error) {
     console.error('Falha ao obter buffer de áudio:', error);
