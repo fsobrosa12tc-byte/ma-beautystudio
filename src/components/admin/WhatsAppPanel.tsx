@@ -1,16 +1,20 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Loader2, QrCode, RefreshCw, Smartphone, WifiOff } from 'lucide-react';
+import { Check, CheckCircle2, Copy, Loader2, QrCode, RefreshCw, Smartphone, WifiOff } from 'lucide-react';
 
 interface WhatsAppStatus {
   connected: boolean;
   state?: string;
   checkedAt?: string;
+  officialNumber?: string;
   qrCodeBase64?: string | null;
   pairingCode?: string | null;
   error?: string;
 }
+
+const POLL_INTERVAL_MS = 5_000;
+const QR_REFRESH_SECONDS = 25;
 
 function formatPairingCode(code: string): string {
   const clean = code.replace(/[^A-Za-z0-9]/g, '');
@@ -30,70 +34,133 @@ function formatTime(iso?: string): string {
 export const WhatsAppPanel: React.FC = () => {
   const [status, setStatus] = useState<WhatsAppStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshingQr, setRefreshingQr] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [countdown, setCountdown] = useState(QR_REFRESH_SECONDS);
+  const [copiedCode, setCopiedCode] = useState(false);
   const connectedRef = useRef(false);
+  const refreshingRef = useRef(false);
 
-  const load = useCallback(async (poll = false) => {
-    if (!poll) setLoading(true);
+  const load = useCallback(async (mode: 'initial' | 'poll' | 'reset') => {
+    if (mode === 'initial') setLoading(true);
+    if (mode === 'reset') {
+      if (refreshingRef.current) return;
+      refreshingRef.current = true;
+      setRefreshingQr(true);
+    }
+
     try {
-      const res = await fetch(`/api/admin/whatsapp${poll ? '?poll=1' : ''}`, { cache: 'no-store' });
+      const res =
+        mode === 'reset'
+          ? await fetch('/api/admin/whatsapp', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'reset' }),
+              cache: 'no-store',
+            })
+          : await fetch(`/api/admin/whatsapp${mode === 'poll' ? '?poll=1' : ''}`, { cache: 'no-store' });
+
       if (res.status === 401 || res.status === 403) {
         window.location.href = '/admin/login?error=403';
         return;
       }
+
       const json = (await res.json()) as WhatsAppStatus;
       if (!res.ok) {
         setError(json.error || 'Falha ao consultar o WhatsApp.');
         return;
       }
+
       setError(null);
       connectedRef.current = json.connected;
-      if (poll && !json.connected) {
-        // Mantém o QR atual; só atualiza o horário da última verificação
+
+      if (mode === 'poll' && !json.connected) {
         setStatus((prev) => (prev ? { ...prev, checkedAt: json.checkedAt, state: json.state } : json));
       } else {
         setStatus(json);
-        if (poll && json.connected) setStatus(json);
+        if (!json.connected) {
+          setCountdown(QR_REFRESH_SECONDS);
+        }
       }
     } catch {
-      setError('Não foi possível falar com o servidor.');
+      if (mode !== 'poll') {
+        setError('Não foi possível falar com o servidor.');
+      }
     } finally {
-      if (!poll) setLoading(false);
+      if (mode === 'initial') setLoading(false);
+      if (mode === 'reset') {
+        refreshingRef.current = false;
+        setRefreshingQr(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    load(false);
+    load('initial');
   }, [load]);
 
-  // Enquanto desconectado, verifica o estado a cada 8s (sem gerar novo QR)
+  // Enquanto desconectado:
+  // - Poll de status a cada 5 segundos
+  // - Contador regressivo de 25s com renovação automática do QR Code
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (!connectedRef.current) load(true);
-    }, 8000);
-    return () => clearInterval(timer);
-  }, [load]);
+    if (status?.connected) return;
 
-  // Se o poll detectar conexão, recarrega o estado final
+    const pollTimer = setInterval(() => {
+      if (!connectedRef.current) {
+        load('poll');
+      }
+    }, POLL_INTERVAL_MS);
+
+    const countdownTimer = setInterval(() => {
+      if (connectedRef.current || refreshingRef.current) return;
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          load('reset');
+          return QR_REFRESH_SECONDS;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => {
+      clearInterval(pollTimer);
+      clearInterval(countdownTimer);
+    };
+  }, [status?.connected, load]);
+
   useEffect(() => {
     if (status?.connected) connectedRef.current = true;
-  }, [status]);
+  }, [status?.connected]);
 
   const handleDisconnect = async () => {
     if (!window.confirm('Desconectar o aparelho? O Concierge IA ficará inativo até um novo pareamento.')) return;
     setBusy(true);
     try {
-      const res = await fetch('/api/admin/whatsapp', { method: 'POST' });
+      const res = await fetch('/api/admin/whatsapp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'logout' }),
+      });
       if (!res.ok) {
         const json = await res.json().catch(() => ({}));
         setError(json.error || 'Falha ao desconectar.');
       } else {
         connectedRef.current = false;
-        await load(false);
+        await load('initial');
       }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleCopyPairingCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code.replace(/[^A-Za-z0-9]/g, ''));
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      // ignora se clipboard estiver bloqueado
     }
   };
 
@@ -106,7 +173,7 @@ export const WhatsAppPanel: React.FC = () => {
       <div className="rounded-2xl border border-[#D4AF37]/25 bg-[#1c191a]/70 p-5">
         {loading && (
           <div className="flex items-center gap-2 text-sm text-[#D5D0CC]">
-            <Loader2 className="w-4 h-4 animate-spin" /> Verificando conexão…
+            <Loader2 className="w-4 h-4 animate-spin" /> Preparando instância e gerando QR Code…
           </div>
         )}
 
@@ -114,10 +181,10 @@ export const WhatsAppPanel: React.FC = () => {
           <div className="space-y-3">
             <p className="text-sm text-red-300">{error}</p>
             <button
-              onClick={() => load(false)}
+              onClick={() => load('reset')}
               className="min-h-[44px] px-4 rounded-xl border border-[#D4AF37]/40 text-xs text-[#D4AF37]"
             >
-              Tentar novamente
+              Resetar Instância e Tentar Novamente
             </button>
           </div>
         )}
@@ -140,15 +207,29 @@ export const WhatsAppPanel: React.FC = () => {
 
         {!loading && !error && status && !status.connected && (
           <div className="space-y-5">
-            <div className="inline-flex items-center gap-2 px-3 py-2 rounded-full bg-amber-500/10 border border-amber-400/30 text-amber-200 text-sm">
-              <WifiOff className="w-4 h-4" /> WhatsApp desconectado
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-2 px-3 py-2 rounded-full bg-amber-500/10 border border-amber-400/30 text-amber-200 text-sm">
+                <WifiOff className="w-4 h-4" /> WhatsApp desconectado
+              </div>
+              <span className="text-xs text-[#D4AF37] font-medium tabular-nums">
+                {refreshingQr ? 'Renovando QR Code…' : `Novo QR automático em ${countdown}s`}
+              </span>
             </div>
 
             {status.qrCodeBase64 ? (
               <div className="flex flex-col items-center">
-                <div className="bg-white p-3 rounded-2xl">
+                <div className="bg-white p-3 rounded-2xl relative">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={status.qrCodeBase64} alt="QR Code para parear o WhatsApp" className="w-60 h-60 sm:w-64 sm:h-64" />
+                  <img
+                    src={status.qrCodeBase64}
+                    alt="QR Code para parear o WhatsApp"
+                    className={`w-60 h-60 sm:w-64 sm:h-64 transition-opacity ${refreshingQr ? 'opacity-40' : 'opacity-100'}`}
+                  />
+                  {refreshingQr && (
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <Loader2 className="w-8 h-8 animate-spin text-[#141213]" />
+                    </div>
+                  )}
                 </div>
                 <p className="text-xs text-[#D5D0CC] mt-3 text-center">
                   WhatsApp → Aparelhos conectados → Conectar um aparelho
@@ -161,27 +242,39 @@ export const WhatsAppPanel: React.FC = () => {
             )}
 
             {status.pairingCode && (
-              <div className="rounded-xl bg-[#141213] border border-[#272425] p-4 text-center">
-                <p className="text-[11px] uppercase tracking-widest text-[#C08478] mb-1">
-                  Pelo próprio iPhone: use o código de pareamento
+              <div className="rounded-xl bg-[#141213] border border-[#D4AF37]/30 p-4 text-center space-y-2">
+                <p className="text-[11px] uppercase tracking-widest text-[#C08478]">
+                  Alternativa pelo próprio iPhone ({status.officialNumber || '5555999289056'})
                 </p>
-                <p className="font-mono text-2xl tracking-[0.25em] text-[#D4AF37]">
-                  {formatPairingCode(status.pairingCode)}
-                </p>
-                <p className="text-[11px] text-[#D5D0CC]/70 mt-2">
-                  Em &quot;Conectar um aparelho&quot; escolha &quot;Conectar com número de telefone&quot;.
+                <div className="flex items-center justify-center gap-3">
+                  <p className="font-mono text-2xl tracking-[0.25em] text-[#D4AF37]">
+                    {formatPairingCode(status.pairingCode)}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyPairingCode(status.pairingCode!)}
+                    className="p-2 rounded-lg border border-[#272425] text-[#D5D0CC] hover:text-[#D4AF37] hover:border-[#D4AF37]/40 transition"
+                    aria-label="Copiar código de pareamento"
+                  >
+                    {copiedCode ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#D5D0CC]/70">
+                  No WhatsApp do celular: Aparelhos conectados → Conectar um aparelho → Conectar com número de telefone.
                 </p>
               </div>
             )}
 
             <button
-              onClick={() => load(false)}
-              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#D4AF37] text-[#141213] text-sm font-semibold"
+              onClick={() => load('reset')}
+              disabled={refreshingQr}
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#D4AF37] text-[#141213] text-sm font-semibold disabled:opacity-60"
             >
-              <RefreshCw className="w-4 h-4" /> Gerar Novo QR Code
+              <RefreshCw className={`w-4 h-4 ${refreshingQr ? 'animate-spin' : ''}`} />
+              <span>{refreshingQr ? 'Resetando e Gerando QR…' : 'Gerar Novo QR Code'}</span>
             </button>
             <p className="text-[11px] text-center text-[#D5D0CC]/60">
-              Última verificação: {formatTime(status.checkedAt)}
+              Verificação automática a cada 5s • Última checagem: {formatTime(status.checkedAt)}
             </p>
           </div>
         )}
