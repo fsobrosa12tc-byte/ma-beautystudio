@@ -5,6 +5,7 @@ import { transcribeAudioWithWhisper } from '@/lib/whisper';
 import { processConciergeMessage } from '@/lib/concierge-agent';
 import { verifyEvolutionWebhook } from '@/lib/request-auth';
 import { claimMessageIdInSession, withDorothySessionLock } from '@/lib/dorothy-queue';
+import { getPhoneSearchVariants } from '@/lib/dorothy-actions';
 import { buildTemporalAnchor } from '@/lib/date-anchor';
 
 export const dynamic = 'force-dynamic';
@@ -91,6 +92,7 @@ export async function POST(req: NextRequest) {
     if (!userPhone || userPhone.length < 8) {
       return NextResponse.json({ ignored: true, reason: 'Identificador de telefone inválido' }, { status: 200 });
     }
+    const phoneVariants = getPhoneSearchVariants(userPhone);
 
     const supabase = getSupabaseServerClient();
 
@@ -228,9 +230,9 @@ export async function POST(req: NextRequest) {
       // Âncora temporal exata em America/Sao_Paulo (data/hora atual + próximos 21 dias)
       const temporalAnchor = buildTemporalAnchor();
 
-      // 5. Acionamento da Dorothy (gemini-3.8-flash direto 25s -> fallback Groq com filtro estrito)
+      // 5. Acionamento da Dorothy (usa variações de 8, 12 e 13 dígitos na consulta de cliente/agendamentos)
       const replyText = await processConciergeMessage({
-        userPhone,
+        userPhone: phoneVariants.digits,
         userName: clientPushName,
         userMessage: userText,
         conversationHistory: historyList,

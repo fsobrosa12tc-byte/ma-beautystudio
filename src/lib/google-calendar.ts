@@ -4,6 +4,7 @@ import { fromZonedTime, toZonedTime } from 'date-fns-tz';
 import { getSupabaseServerClient } from './supabase';
 import { STUDIO_CONFIG } from './constants';
 import { describeStudioYmd, getStudioDateParts } from './date-anchor';
+import { getPhoneSearchVariants } from './dorothy-actions';
 import { getStudioScheduleConfig, type StudioScheduleConfig } from './studio-config';
 
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
@@ -507,15 +508,14 @@ export async function createAppointmentEvent(params: {
       };
     }
 
-    // Obter ou cadastrar cliente no Supabase (comparando últimos 8 dígitos para evitar duplicidade 12/13 dígitos)
+    // Obter ou cadastrar cliente no Supabase (busca multi-formato 8, 12 e 13 dígitos; novo cadastro em 13 dígitos)
     let clienteId: string;
-    const cleanPhoneDigits = params.clienteTelefone.replace(/\D/g, '');
-    const last8 = cleanPhoneDigits.slice(-8);
-    const { data: clienteExistente } = last8.length >= 8
+    const phoneVariants = getPhoneSearchVariants(params.clienteTelefone);
+    const { data: clienteExistente } = phoneVariants.last8.length >= 8
       ? await supabase
           .from('clientes')
           .select('id, nome')
-          .ilike('telefone', `%${last8}`)
+          .or(phoneVariants.orFilter)
           .order('created_at', { ascending: true })
           .limit(1)
           .maybeSingle()
@@ -531,10 +531,11 @@ export async function createAppointmentEvent(params: {
         await supabase.from('clientes').update({ nome: params.clienteNome.trim() }).eq('id', clienteId);
       }
     } else {
+      const normalizedPhone = phoneVariants.last8.length >= 8 ? phoneVariants.phone13 : params.clienteTelefone;
       const { data: novoCliente, error: errCliente } = await supabase
         .from('clientes')
         .insert({
-          telefone: params.clienteTelefone,
+          telefone: normalizedPhone,
           nome: params.clienteNome.trim(),
         })
         .select('id')
@@ -728,19 +729,29 @@ export async function updateAppointmentEvent(params: {
     // Atualiza ou vincula cliente no Supabase
     let finalClienteId = ag.cliente_id as string;
     if (finalTelefone !== clienteRel?.telefone) {
-      const { data: existingByPhone } = await supabase
-        .from('clientes')
-        .select('id')
-        .eq('telefone', finalTelefone)
-        .maybeSingle();
+      const updVariants = getPhoneSearchVariants(finalTelefone);
+      const { data: existingByPhone } = updVariants.last8.length >= 8
+        ? await supabase
+            .from('clientes')
+            .select('id')
+            .or(updVariants.orFilter)
+            .order('created_at', { ascending: true })
+            .limit(1)
+            .maybeSingle()
+        : await supabase
+            .from('clientes')
+            .select('id')
+            .eq('telefone', finalTelefone)
+            .maybeSingle();
 
       if (existingByPhone) {
         finalClienteId = existingByPhone.id;
         await supabase.from('clientes').update({ nome: finalNome }).eq('id', finalClienteId);
       } else {
+        const normalizedNewPhone = updVariants.last8.length >= 8 ? updVariants.phone13 : finalTelefone;
         const { data: createdClient, error: cErr } = await supabase
           .from('clientes')
-          .insert({ telefone: finalTelefone, nome: finalNome })
+          .insert({ telefone: normalizedNewPhone, nome: finalNome })
           .select('id')
           .single();
         if (cErr || !createdClient) throw new Error(cErr?.message || 'Erro ao atualizar telefone do cliente.');

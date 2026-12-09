@@ -61,6 +61,55 @@ export interface DorothyActionPayload {
   reason?: string;
 }
 
+export interface PhoneSearchVariants {
+  digits: string;
+  last8: string;
+  ddd: string;
+  phone12: string;
+  phone13: string;
+  orFilter: string;
+}
+
+/**
+ * Gera variações de busca de telefone brasileiro (8, 12 e 13 dígitos)
+ * para eliminar falhas causadas pela presença ou ausência do 9º dígito no WhatsApp.
+ */
+export function getPhoneSearchVariants(rawPhone: string): PhoneSearchVariants {
+  const digits = rawPhone.replace(/\D/g, '');
+  if (digits.length < 8) {
+    return {
+      digits,
+      last8: digits,
+      ddd: '55',
+      phone12: digits,
+      phone13: digits,
+      orFilter: '',
+    };
+  }
+
+  const last8 = digits.slice(-8);
+  const withoutCountry = digits.length >= 12 && digits.startsWith('55') ? digits.slice(2) : digits;
+  const dddRaw =
+    withoutCountry.length >= 11
+      ? withoutCountry.slice(0, -9).slice(-2)
+      : withoutCountry.length >= 10
+        ? withoutCountry.slice(0, -8).slice(-2)
+        : '';
+  const ddd = dddRaw.length === 2 ? dddRaw : '55';
+
+  const phone12 = `55${ddd}${last8}`;
+  const phone13 = `55${ddd}9${last8}`;
+
+  return {
+    digits,
+    last8,
+    ddd,
+    phone12,
+    phone13,
+    orFilter: `telefone.eq.${phone12},telefone.eq.${phone13},telefone.ilike.%${last8}`,
+  };
+}
+
 function normalizeText(value: string): string {
   return value
     .normalize('NFD')
@@ -132,21 +181,20 @@ export function findCatalogService(catalog: CatalogServiceItem[], requested?: st
 }
 
 /**
- * Localiza cliente pelos últimos 8 dígitos (compatível com números 12 e 13 dígitos do RS/DDD 55)
- * e busca todos os agendamentos futuros com status = 'confirmado'.
+ * Localiza cliente pelas variações de 8, 12 e 13 dígitos (.or)
+ * e busca todos os agendamentos futuros com status = 'confirmado' em todos os cliente_id encontrados.
  */
 export async function searchFutureAppointments(
   supabase: SupabaseClient,
   params: { telefone?: string; nome?: string; fallbackPhone: string }
 ): Promise<ActiveAppointmentSummary[]> {
-  const rawPhone = (params.telefone?.trim() || params.fallbackPhone || '').replace(/\D/g, '');
-  const last8 = rawPhone.slice(-8);
+  const variants = getPhoneSearchVariants(params.telefone?.trim() || params.fallbackPhone || '');
 
-  if (last8.length >= 8 && !params.nome?.trim()) {
+  if (variants.last8.length >= 8 && !params.nome?.trim()) {
     const { data: clientesMatch, error: cliErr } = await supabase
       .from('clientes')
       .select('id, nome, telefone')
-      .ilike('telefone', `%${last8}`)
+      .or(variants.orFilter)
       .order('created_at', { ascending: true });
 
     if (cliErr) throw cliErr;
@@ -210,7 +258,7 @@ export async function searchFutureAppointments(
     const cNome = (cliente?.nome || '').trim();
     const cTel = (cliente?.telefone || '').trim();
 
-    const phoneOk = rawPhone ? phonesMatch(rawPhone, cTel) : false;
+    const phoneOk = variants.digits ? phonesMatch(variants.digits, cTel) : false;
     const nameOk = targetName ? namesMatch(targetName, cNome) : false;
 
     if (params.telefone && !phoneOk && !(targetName && nameOk)) continue;
@@ -246,8 +294,7 @@ export async function loadLiveAgendaSnapshot(
   anchor: TemporalAnchor,
   userPhone: string
 ): Promise<LiveAgendaSnapshot> {
-  const phoneDigits = userPhone.replace(/\D/g, '');
-  const last8 = phoneDigits.slice(-8);
+  const variants = getPhoneSearchVariants(userPhone);
   const next14Days = anchor.days.slice(0, 14);
   const nowDate = new Date();
   const nowIso = nowDate.toISOString();
@@ -255,11 +302,11 @@ export async function loadLiveAgendaSnapshot(
   const rangeEndIso = fromZonedTime(`${next14Days[next14Days.length - 1].isoDate}T23:59:59.999`, TIMEZONE).toISOString();
 
   const [clientesRes, busyRowsRes, studioConfig, calendarBusyIntervals] = await Promise.all([
-    last8.length >= 8
+    variants.last8.length >= 8
       ? supabase
           .from('clientes')
           .select('id, nome, telefone')
-          .ilike('telefone', `%${last8}`)
+          .or(variants.orFilter)
           .order('created_at', { ascending: true })
       : Promise.resolve({ data: null, error: null }),
     supabase
@@ -314,9 +361,11 @@ export async function loadLiveAgendaSnapshot(
   }
 
   console.log('[DOROTHY DB CHECK]', {
-    phoneDigits,
-    last8,
-    clienteId: primaryCliente?.id || null,
+    phoneDigits: variants.digits,
+    last8: variants.last8,
+    phone12: variants.phone12,
+    phone13: variants.phone13,
+    clienteIds,
     agendamentosEncontrados: activeBookings.length,
   });
 
