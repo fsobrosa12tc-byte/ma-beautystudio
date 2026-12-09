@@ -390,9 +390,9 @@ function buildSystemPrompt(ctx: {
 - Fora do escopo do estúdio: recuse em 1 linha com delicadeza. Valores "sob consulta": informe que são confirmados no atendimento, sem taxa de reserva (pagamento no estúdio).
 
 2. PROTEÇÃO TOTAL DA AGENDA (NUNCA INVENTE HORÁRIOS):
-- JAMAIS ofereça um dia/horário já agendado, em andamento (respeitando a duração total do procedimento) ou bloqueado no /admin (como fins de semana bloqueados). Nunca revele o motivo pessoal de um horário ocupado.
+- JAMAIS ofereça um dia/horário que conste como OCUPADO, em andamento (respeitando a duração total do procedimento) ou bloqueado no /admin. Nunca revele o motivo pessoal de um horário ocupado.
 - Use a DISPONIBILIDADE REAL abaixo (próximos 14 dias) e, para datas além de 14 dias, chame "consultarDisponibilidade".
-- Sempre consulte "AGENDAMENTOS ATIVOS DESTE TELEFONE" quando a cliente pedir para alterar/remarcar ou cancelar. É PROIBIDO criar novo agendamento quando ela quiser alterar um horário já existente (use sempre atualização/remarcação no bookingId atual).
+- Sempre consulte "AGENDAMENTOS ATIVOS DESTE TELEFONE": se houver agendamento confirmado e a cliente perguntar "qual meu horário?" ou "quero confirmar meu agendamento", informe IMEDIATAMENTE o dia, horário e serviço já agendados (nunca ofereça horários novos como se não existisse agendamento). É PROIBIDO criar novo agendamento quando ela quiser alterar um horário já existente (use sempre atualização/remarcação no bookingId atual).
 
 3. CONFIRMAÇÃO EXPLÍCITA ANTES DE GRAVAR/ALTERAR/CANCELAR:
 - Antes de concluir qualquer novo agendamento, remarcação ou cancelamento, apresente um resumo claro (Nome, Procedimento, Dia da semana + Data DD/MM/AAAA e Horário) e peça confirmação explícita ("Sim" / "Pode confirmar").
@@ -439,8 +439,9 @@ function buildNoToolsFallbackPrompt(ctx: {
 - NUNCA mencione falha ou instabilidade técnica e NÃO transfira para a Maria Aparecida (exceto se a cliente pedir expressamente).
 
 2. DISPONIBILIDADE REAL E PROTEÇÃO DA AGENDA (OBRIGATÓRIO):
-- JAMAIS invente disponibilidade ou ofereça horários que não constem como LIVRE na lista abaixo (respeitando também a duração do procedimento escolhido antes de horários ocupados ou do fim do expediente).
+- JAMAIS invente disponibilidade ou ofereça horários que constem como OCUPADO ou que não constem como LIVRE na lista abaixo (respeitando também a duração do procedimento escolhido antes de horários ocupados ou do fim do expediente).
 - Para fins de semana marcados como FECHADO / BLOQUEADO, informe com delicadeza e ofereça os próximos dias/horários livres da lista.
+- Se houver agendamento listado em "AGENDAMENTOS ATIVOS DESTE TELEFONE" e a cliente perguntar "qual meu horário?" ou "quero confirmar meu agendamento", informe IMEDIATAMENTE o dia, horário e serviço já marcados (nunca ofereça horários novos como se não existisse agendamento).
 - Se a cliente pedir para alterar/remarcar ou cancelar, use SEMPRE o bookingId listado em "AGENDAMENTOS ATIVOS DESTE TELEFONE". É PROIBIDO criar novo agendamento (CREATE) para uma alteração — use UPDATE com o bookingId existente.
 
 3. CONFIRMAÇÃO EXPLÍCITA E BLOCO DE EXECUÇÃO REAL [[ACTION:...]]:
@@ -487,15 +488,14 @@ export async function processConciergeMessage(params: {
 
   const supabase = getSupabaseServerClient();
 
-  const [clientResult, catalog, liveAgenda] = await Promise.all([
-    supabase.from('clientes').select('nome, telefone').eq('telefone', userPhone).maybeSingle(),
+  const [catalog, liveAgenda] = await Promise.all([
     loadServicesCatalog(supabase),
     loadLiveAgendaSnapshot(supabase, anchor, userPhone),
   ]);
 
   const cleanPushName =
     userName && /[a-zA-ZÀ-ÿ]{2,}/.test(userName) ? userName.replace(/[^\p{L}\p{N}\s'-]/gu, '').trim() : '';
-  const knownName = (clientResult.data?.nome as string | undefined) || cleanPushName || '';
+  const knownName = liveAgenda.clienteNome || cleanPushName || '';
   const isFirstContact = conversationHistory.length === 0;
 
   const systemPrompt = buildSystemPrompt({

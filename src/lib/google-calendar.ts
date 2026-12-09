@@ -460,13 +460,23 @@ export async function createAppointmentEvent(params: {
       };
     }
 
-    // Obter ou cadastrar cliente no Supabase
+    // Obter ou cadastrar cliente no Supabase (comparando últimos 8 dígitos para evitar duplicidade 12/13 dígitos)
     let clienteId: string;
-    const { data: clienteExistente } = await supabase
-      .from('clientes')
-      .select('id, nome')
-      .eq('telefone', params.clienteTelefone)
-      .maybeSingle();
+    const cleanPhoneDigits = params.clienteTelefone.replace(/\D/g, '');
+    const last8 = cleanPhoneDigits.slice(-8);
+    const { data: clienteExistente } = last8.length >= 8
+      ? await supabase
+          .from('clientes')
+          .select('id, nome')
+          .ilike('telefone', `%${last8}`)
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle()
+      : await supabase
+          .from('clientes')
+          .select('id, nome')
+          .eq('telefone', params.clienteTelefone)
+          .maybeSingle();
 
     if (clienteExistente) {
       clienteId = clienteExistente.id;
