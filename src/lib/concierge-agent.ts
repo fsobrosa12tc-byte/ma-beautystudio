@@ -26,29 +26,26 @@ import {
 } from './dorothy-actions';
 import { getSupabaseServerClient } from './supabase';
 
-// Primário direto no Google Gemini; fallback em Google AI e Groq Cloud.
+// Primário direto no Google Gemini (timeout curto 5s); fallback instantâneo na Groq Cloud.
 const PRIMARY_MODEL = 'gemini-3.8-flash';
-const DEFAULT_GEMINI_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash'] as const;
 const GEMINI_MAX_STEPS = 3; // Limite estrito para evitar estouro de RPM (429) no plano gratuito
-const GEMINI_OVERLOAD_RETRY_DELAYS_MS = [1500, 3000] as const;
 
 const GROQ_EXCLUDED_REGEX = /allam-|orpheus|whisper|prompt-guard|safeguard/i;
 const GROQ_DEFAULT_FALLBACK_MODELS = [
-  'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
+  'openai/gpt-oss-120b',
   'qwen/qwen3.8-27b',
 ] as const;
 const GROQ_MODELS_CACHE_TTL_MS = 10 * 60 * 1000; // Cache de 10 minutos em memória
-const GEMINI_MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
 const GEMINI_RATE_LIMIT_COOLDOWN_MS = 25 * 1000;
 
-const GEMINI_TIMEOUT_MS = 15_000;
-const GROQ_CALL_TIMEOUT_MS = 12_000;
-const DISCOVERY_TIMEOUT_MS = 4_000;
+const GEMINI_TIMEOUT_MS = 5_000; // 5 segundos máximo no Gemini
+const GROQ_CALL_TIMEOUT_MS = 6_000;
+const DISCOVERY_TIMEOUT_MS = 2_000;
 const MAX_HISTORY_MESSAGES = 6;
 const TEMPERATURE = 0.2;
 const GROQ_FALLBACK_TEMPERATURE = 0.3;
-const GROQ_FALLBACK_MAX_TOKENS = 400;
+const GROQ_FALLBACK_MAX_TOKENS = 350;
 const MAX_TOKENS = 550;
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 const SERVICES_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -141,67 +138,13 @@ async function loadServicesCatalog(
   }));
 }
 
-function scoreFlashModel(modelId: string): number {
-  const lower = modelId.toLowerCase();
-  const verMatch = lower.match(/gemini-(\d+)(?:\.(\d+))?/);
-  const major = verMatch ? Number(verMatch[1]) : 0;
-  const minor = verMatch?.[2] ? Number(verMatch[2]) : 0;
-  let score = major * 1000 + minor * 100;
-
-  if (lower.endsWith('-flash') || /gemini-\d+\.\d+-flash(-\d+)?$/.test(lower)) score += 50;
-  if (lower.includes('-lite')) score -= 10;
-  if (lower.includes('preview')) score -= 20;
-  if (lower.includes('exp')) score -= 30;
-  return score;
-}
-
-async function discoverActiveGeminiFlashModels(apiKey: string): Promise<string[]> {
-  if (modelCaches.geminiModels && Date.now() - modelCaches.geminiModels.at < GEMINI_MODELS_CACHE_TTL_MS) {
-    return modelCaches.geminiModels.models;
-  }
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-      { method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) }
-    );
-    if (!res.ok) return [...DEFAULT_GEMINI_FALLBACKS].slice(0, 1);
-
-    const json = (await res.json()) as {
-      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
-    };
-
-    const candidates = (json.models || [])
-      .filter((m) => {
-        const name = (m.name || '').replace(/^models\//, '');
-        const methods = m.supportedGenerationMethods || [];
-        return (
-          methods.includes('generateContent') &&
-          /gemini/i.test(name) &&
-          /flash/i.test(name) &&
-          name !== PRIMARY_MODEL &&
-          name !== 'gemini-3.8-flash-lite' &&
-          !/embedding|tts|image|audio|thinking/i.test(name)
-        );
-      })
-      .map((m) => (m.name || '').replace(/^models\//, ''))
-      .sort((a, b) => scoreFlashModel(b) - scoreFlashModel(a));
-
-    const selected = candidates.length > 0 ? candidates.slice(0, 1) : [...DEFAULT_GEMINI_FALLBACKS].slice(0, 1);
-    modelCaches.geminiModels = { at: Date.now(), models: selected };
-    return selected;
-  } catch (err) {
-    console.warn('[DOROTHY] Falha ao listar modelos Gemini em v1beta/models:', err);
-    return [...DEFAULT_GEMINI_FALLBACKS].slice(0, 1);
-  }
-}
-
 function rankGroqConversationalModel(id: string): number {
   const lower = id.toLowerCase();
-  if (lower === 'openai/gpt-oss-120b') return 0;
-  if (lower === 'openai/gpt-oss-20b') return 1;
+  if (lower === 'openai/gpt-oss-20b') return 0;
+  if (lower === 'openai/gpt-oss-120b') return 1;
   if (lower === 'qwen/qwen3.8-27b') return 2;
-  if (lower.includes('gpt-oss-120b')) return 3;
-  if (lower.includes('gpt-oss-20b')) return 4;
+  if (lower.includes('gpt-oss-20b')) return 3;
+  if (lower.includes('gpt-oss-120b')) return 4;
   if (lower.includes('qwen3.8')) return 5;
   if (lower.includes('qwen')) return 6;
   if (lower === 'llama-3.3-70b-versatile') return 7;
@@ -315,30 +258,11 @@ async function callGroqChatCompletions(params: {
   return JSON.parse(rawText) as GroqChatCompletionResponse;
 }
 
-function isTransientOverloadError(error: unknown): boolean {
-  const err = error as { statusCode?: number; status?: number; message?: string; cause?: { message?: string } };
-  const status = err?.statusCode ?? err?.status;
-  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`;
-  return status === 503 || /\b503\b|UNAVAILABLE|high demand|overloaded/i.test(msg);
-}
-
-const waitMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
 function isQuotaOrRateLimitError(error: unknown): boolean {
   const err = error as { statusCode?: number; status?: number; message?: string; cause?: { message?: string } };
   const status = err?.statusCode ?? err?.status;
   const msg = `${err?.message || ''} ${err?.cause?.message || ''}`;
   return status === 429 || /429|quota|rate.?limit|RESOURCE_EXHAUSTED|exceeded your current quota/i.test(msg);
-}
-
-function isModelNotFoundError(error: unknown): boolean {
-  const err = error as { statusCode?: number; status?: number; message?: string; cause?: { message?: string } };
-  const status = err?.statusCode ?? err?.status;
-  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`;
-  return (
-    status === 404 ||
-    /404|model_not_found|is not found|not found for api version|not supported for generateContent|decommissioned/i.test(msg)
-  );
 }
 
 function isThinkingConfigError(error: unknown): boolean {
@@ -1016,9 +940,7 @@ export async function processConciergeMessage(params: {
   };
 
   // -------------------------------------------------------------------------
-  // 1. Google Gemini:
-  //    - Até 2 retentativas (1500ms e 3000ms) para 503/UNAVAILABLE/high demand/overloaded
-  //    - Se continuar indisponível, tenta gemini-2.5-flash / primeiro flash ativo em v1beta/models
+  // 1. Google Gemini (5s max, sem retentativas lentas -> fallback instantâneo Groq)
   // -------------------------------------------------------------------------
   const now = Date.now();
   const geminiInRateLimitCooldown = Boolean(
@@ -1026,78 +948,42 @@ export async function processConciergeMessage(params: {
   );
 
   if (geminiApiKey && !geminiInRateLimitCooldown) {
-    const primaryKnownMissing = Boolean(
-      modelCaches.primaryGeminiNotFoundUntil && modelCaches.primaryGeminiNotFoundUntil > now
-    );
+    try {
+      return await finalizeReply(await runWithGemini(PRIMARY_MODEL));
+    } catch (primaryErr) {
+      console.error(`[DOROTHY] Erro/timeout 5s no Gemini ${PRIMARY_MODEL}, acionando Groq:`, primaryErr);
+      if (completedActionSummary) return completedActionSummary;
 
-    if (!primaryKnownMissing) {
-      for (let attempt = 0; attempt <= GEMINI_OVERLOAD_RETRY_DELAYS_MS.length; attempt++) {
-        try {
-          return await finalizeReply(await runWithGemini(PRIMARY_MODEL));
-        } catch (primaryErr) {
-          console.error(
-            `[DOROTHY] Erro no modelo Gemini ${PRIMARY_MODEL} (tentativa ${attempt + 1}):`,
-            primaryErr
-          );
-          if (completedActionSummary) return completedActionSummary;
-
-          if (isTransientOverloadError(primaryErr) && attempt < GEMINI_OVERLOAD_RETRY_DELAYS_MS.length) {
-            const delay = GEMINI_OVERLOAD_RETRY_DELAYS_MS[attempt];
-            console.info(`[DOROTHY] ${PRIMARY_MODEL} sobrecarregado (503). Aguardando ${delay}ms para retentar...`);
-            await waitMs(delay);
-            continue;
-          }
-
-          if (isQuotaOrRateLimitError(primaryErr)) {
-            modelCaches.geminiRateLimitedUntil = Date.now() + GEMINI_RATE_LIMIT_COOLDOWN_MS;
-          } else if (isModelNotFoundError(primaryErr)) {
-            modelCaches.primaryGeminiNotFoundUntil = Date.now() + GEMINI_MODELS_CACHE_TTL_MS;
-          }
-          break;
-        }
-      }
-    }
-
-    // Se gemini-3.8-flash falhou (503, 404 ou timeout), tenta fallback dentro do Google AI (se não for 429)
-    const afterPrimaryRateLimited = Boolean(
-      modelCaches.geminiRateLimitedUntil && modelCaches.geminiRateLimitedUntil > Date.now()
-    );
-
-    if (!afterPrimaryRateLimited) {
-      const discoveredGemini = await discoverActiveGeminiFlashModels(geminiApiKey);
-      const googleFallbacks = Array.from(
-        new Set(['gemini-2.5-flash', ...discoveredGemini].filter((id) => id !== PRIMARY_MODEL))
-      ).slice(0, 2);
-
-      for (const modelId of googleFallbacks) {
-        try {
-          console.info(`[DOROTHY] Tentando modelo Gemini alternativo: ${modelId}`);
-          return await finalizeReply(await runWithGemini(modelId));
-        } catch (fallbackErr) {
-          console.error(`[DOROTHY] Erro no modelo Gemini alternativo ${modelId}:`, fallbackErr);
-          if (completedActionSummary) return completedActionSummary;
-          if (isQuotaOrRateLimitError(fallbackErr)) {
-            modelCaches.geminiRateLimitedUntil = Date.now() + GEMINI_RATE_LIMIT_COOLDOWN_MS;
-            break;
-          }
-        }
+      if (isQuotaOrRateLimitError(primaryErr)) {
+        modelCaches.geminiRateLimitedUntil = Date.now() + GEMINI_RATE_LIMIT_COOLDOWN_MS;
       }
     }
   }
 
   // -------------------------------------------------------------------------
-  // 2. Fallback na Groq Cloud (sem tools e sem tool_choice; temperature 0.3, max_tokens 400):
-  //    Prioridade: openai/gpt-oss-120b -> openai/gpt-oss-20b -> qwen/qwen3.8-27b
+  // 2. Fallback Ultra-Rápido na Groq Cloud (sem tools, max_tokens 350):
+  //    Prioridade: openai/gpt-oss-20b -> openai/gpt-oss-120b -> qwen/qwen3.8-27b
   // -------------------------------------------------------------------------
   if (groqApiKey) {
-    const discoveredGroq = await discoverActiveGroqModels(groqApiKey);
-    const groqCandidates = Array.from(
-      new Set([...GROQ_DEFAULT_FALLBACK_MODELS, ...discoveredGroq])
-    ).filter((id) => !GROQ_EXCLUDED_REGEX.test(id));
-
+    const groqCandidates = [...GROQ_DEFAULT_FALLBACK_MODELS];
     for (const groqModel of groqCandidates) {
       try {
-        console.info(`[DOROTHY] Tentando fallback Groq (sem tools): ${groqModel}`);
+        console.info(`[DOROTHY] Fallback rápido Groq: ${groqModel}`);
+        return await finalizeReply(await runGroqWithoutTools(groqModel));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error('[DOROTHY GROQ ERROR]', `[${groqModel}] ${message}`, error);
+      }
+    }
+
+    // Se os 3 principais falharem, tenta demais modelos conversacionais descobertos
+    const discoveredGroq = await discoverActiveGroqModels(groqApiKey);
+    const extraGroq = discoveredGroq.filter(
+      (id) => !GROQ_EXCLUDED_REGEX.test(id) && !groqCandidates.includes(id as (typeof GROQ_DEFAULT_FALLBACK_MODELS)[number])
+    );
+    for (const groqModel of extraGroq) {
+      try {
+        console.info(`[DOROTHY] Fallback Groq adicional: ${groqModel}`);
         return await finalizeReply(await runGroqWithoutTools(groqModel));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

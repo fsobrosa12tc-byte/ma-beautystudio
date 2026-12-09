@@ -30,6 +30,53 @@ function getCalendarClient(): calendar_v3.Calendar {
   return google.calendar({ version: 'v3', auth });
 }
 
+/**
+ * Lista eventos ocupados no Google Calendar para um intervalo único com timeout curto,
+ * evitando múltiplas chamadas por dia e travamentos na resposta do webhook.
+ */
+export async function listCalendarBusyIntervals(
+  timeMinIso: string,
+  timeMaxIso: string,
+  timeoutMs: number = 3000
+): Promise<Array<{ start: Date; end: Date }>> {
+  const calendarId = process.env.GOOGLE_CALENDAR_ID;
+  if (!calendarId) return [];
+
+  try {
+    const calendar = getCalendarClient();
+    const res = await calendar.events.list(
+      {
+        calendarId,
+        timeMin: timeMinIso,
+        timeMax: timeMaxIso,
+        singleEvents: true,
+        orderBy: 'startTime',
+      },
+      { timeout: timeoutMs }
+    );
+
+    const intervals: Array<{ start: Date; end: Date }> = [];
+    for (const event of res.data.items || []) {
+      if (event.status === 'cancelled') continue;
+      if (event.start?.dateTime && event.end?.dateTime) {
+        intervals.push({
+          start: new Date(event.start.dateTime),
+          end: new Date(event.end.dateTime),
+        });
+      } else if (event.start?.date && event.end?.date && event.transparency !== 'transparent') {
+        intervals.push({
+          start: fromZonedTime(`${event.start.date}T00:00:00`, TIMEZONE),
+          end: fromZonedTime(`${event.end.date}T00:00:00`, TIMEZONE),
+        });
+      }
+    }
+    return intervals;
+  } catch (err) {
+    console.warn('[GOOGLE CALENDAR] Timeout/erro ao listar intervalo rápido:', err);
+    return [];
+  }
+}
+
 export interface TimeSlot {
   start: string;
   end: string;

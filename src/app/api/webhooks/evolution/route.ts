@@ -11,7 +11,7 @@ export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
 // Sem sleep no servidor: a "digitação" é simulada pela própria Evolution API (campo delay do sendText).
-const EVOLUTION_REPLY_DELAY_MS = 1800;
+const EVOLUTION_REPLY_DELAY_MS = 1500;
 const MESSAGE_ID_TTL_MS = 5 * 60 * 1000; // TTL de 5 minutos para deduplicação síncrona em memória
 
 const globalForWebhookDedup = globalThis as unknown as {

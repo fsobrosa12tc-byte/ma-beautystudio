@@ -1,14 +1,16 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { addMinutes, isAfter, isBefore } from 'date-fns';
 import { fromZonedTime } from 'date-fns-tz';
 import { STUDIO_CONFIG } from './constants';
 import { getStudioDateParts, type TemporalAnchor } from './date-anchor';
 import {
   cancelAppointmentEvent,
   createAppointmentEvent,
-  getAvailableSlots,
+  listCalendarBusyIntervals,
   rescheduleAppointmentEvent,
   updateAppointmentEvent,
 } from './google-calendar';
+import { getStudioScheduleConfig } from './studio-config';
 
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 const ACTION_TAG_REGEX = /\[\[ACTION:([\s\S]*?)\]\]/gi;
@@ -235,9 +237,9 @@ export async function searchFutureAppointments(
 }
 
 /**
- * Consulta em tempo real:
+ * Consulta em tempo real com máxima velocidade (4 chamadas em paralelo + cálculo em memória):
  * 1) Cliente + agendamentos confirmados pelos últimos 8 dígitos (logando [DOROTHY DB CHECK])
- * 2) Horários ocupados + livres nos próximos 14 dias (Supabase + Google Calendar + bloqueios /admin)
+ * 2) Horários ocupados + livres nos próximos 14 dias (Supabase + Google Calendar com timeout 3000ms + bloqueios /admin)
  */
 export async function loadLiveAgendaSnapshot(
   supabase: SupabaseClient,
@@ -247,10 +249,12 @@ export async function loadLiveAgendaSnapshot(
   const phoneDigits = userPhone.replace(/\D/g, '');
   const last8 = phoneDigits.slice(-8);
   const next14Days = anchor.days.slice(0, 14);
-  const nowIso = new Date().toISOString();
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const rangeStartIso = fromZonedTime(`${next14Days[0].isoDate}T00:00:00`, TIMEZONE).toISOString();
   const rangeEndIso = fromZonedTime(`${next14Days[next14Days.length - 1].isoDate}T23:59:59.999`, TIMEZONE).toISOString();
 
-  const [clientesRes, busyRowsRes, dayResults] = await Promise.all([
+  const [clientesRes, busyRowsRes, studioConfig, calendarBusyIntervals] = await Promise.all([
     last8.length >= 8
       ? supabase
           .from('clientes')
@@ -263,14 +267,10 @@ export async function loadLiveAgendaSnapshot(
       .select('data_hora_inicio, data_hora_fim')
       .eq('status', 'confirmado')
       .lt('data_hora_inicio', rangeEndIso)
-      .gt('data_hora_fim', nowIso)
+      .gt('data_hora_fim', rangeStartIso)
       .order('data_hora_inicio', { ascending: true }),
-    Promise.all(
-      next14Days.map(async (day) => ({
-        day,
-        avail: await getAvailableSlots(day.isoDate, 60),
-      }))
-    ),
+    getStudioScheduleConfig(supabase),
+    listCalendarBusyIntervals(rangeStartIso, rangeEndIso, 3000),
   ]);
 
   const clientesMatch = (clientesRes.data || []) as Array<{ id: string; nome: string | null; telefone: string }>;
@@ -320,31 +320,66 @@ export async function loadLiveAgendaSnapshot(
     agendamentosEncontrados: activeBookings.length,
   });
 
-  // Agrupa intervalos ocupados por data YYYY-MM-DD (sem expor nomes/motivos de outras clientes)
+  // Unifica intervalos ocupados do Supabase + Google Calendar e agrupa por dia em memória
+  const allBusyIntervals: Array<{ start: Date; end: Date }> = [...calendarBusyIntervals];
   const occupiedByDay = new Map<string, string[]>();
+
   for (const row of busyRowsRes.data || []) {
-    const startParts = getStudioDateParts(new Date(row.data_hora_inicio as string), TIMEZONE);
-    const endParts = getStudioDateParts(new Date(row.data_hora_fim as string), TIMEZONE);
+    const start = new Date(row.data_hora_inicio as string);
+    const end = new Date(row.data_hora_fim as string);
+    allBusyIntervals.push({ start, end });
+
+    const startParts = getStudioDateParts(start, TIMEZONE);
+    const endParts = getStudioDateParts(end, TIMEZONE);
     const list = occupiedByDay.get(startParts.isoDate) ?? [];
     list.push(`${startParts.timeHm}-${endParts.timeHm}`);
     occupiedByDay.set(startParts.isoDate, list);
   }
 
-  const availabilityLines = dayResults.map(({ day, avail }) => {
+  const [startH = 8, startM = 30] = studioConfig.horarioInicio.split(':').map(Number);
+  const [endH = 19, endM = 0] = studioConfig.horarioFim.split(':').map(Number);
+  const stepMinutes = studioConfig.intervaloMinutos || 30;
+  const horarioFuncionamento = `${studioConfig.horarioInicio} às ${studioConfig.horarioFim}`;
+
+  const availabilityLines = next14Days.map((day) => {
+    if (day.dayOfWeek === 6 && !studioConfig.liberarSabado) {
+      return `- ${day.label}: FECHADO / BLOQUEADO (Sábado fechado)`;
+    }
+    if (day.dayOfWeek === 0 && !studioConfig.liberarDomingo) {
+      return `- ${day.label}: FECHADO / BLOQUEADO (Domingo fechado)`;
+    }
+
+    const workStartUtc = fromZonedTime(
+      `${day.isoDate}T${String(startH).padStart(2, '0')}:${String(startM).padStart(2, '0')}:00`,
+      TIMEZONE
+    );
+    const workEndUtc = fromZonedTime(
+      `${day.isoDate}T${String(endH).padStart(2, '0')}:${String(endM).padStart(2, '0')}:00`,
+      TIMEZONE
+    );
+
+    const freeTimes: string[] = [];
+    let cursorUtc = new Date(workStartUtc);
+    while (true) {
+      const candidateEndUtc = addMinutes(cursorUtc, 60);
+      if (isAfter(candidateEndUtc, workEndUtc)) break;
+      if (!isBefore(cursorUtc, nowDate)) {
+        const hasConflict = allBusyIntervals.some(
+          (busy) => isBefore(cursorUtc, busy.end) && isAfter(candidateEndUtc, busy.start)
+        );
+        if (!hasConflict) {
+          freeTimes.push(getStudioDateParts(cursorUtc, TIMEZONE).timeHm);
+        }
+      }
+      cursorUtc = addMinutes(cursorUtc, stepMinutes);
+    }
+
     const occupied = occupiedByDay.get(day.isoDate) || [];
     const occupiedNote = occupied.length > 0 ? ` | OCUPADO: ${occupied.join(', ')}` : '';
-
-    if (!avail.success) {
-      return `- ${day.label}: falha momentânea na leitura da agenda${occupiedNote}`;
-    }
-    if (avail.blockedDay) {
-      return `- ${day.label}: FECHADO / BLOQUEADO (${avail.message || 'sem expediente'})`;
-    }
-    if (avail.slots.length === 0) {
+    if (freeTimes.length === 0) {
       return `- ${day.label}: LOTADO (nenhum horário livre)${occupiedNote}`;
     }
-    const times = avail.slots.map((s) => s.formattedTime).join(', ');
-    return `- ${day.label} [${avail.horarioFuncionamento}]: LIVRE em ${times}${occupiedNote}`;
+    return `- ${day.label} [${horarioFuncionamento}]: LIVRE em ${freeTimes.join(', ')}${occupiedNote}`;
   });
 
   const activeBookingsText =
