@@ -18,7 +18,9 @@ interface WhatsAppStatus {
 }
 
 const POLL_INTERVAL_MS = 4_000;
-const AUTO_RESTART_MIN_GAP_MS = 20_000;
+const AUTO_RESTART_MIN_GAP_MS = 45_000;
+const AUTO_RESTART_MIN_MISSES = 3; // leituras seguidas com a sessão fechada antes de reiniciar
+const CODE_ROTATION_SECONDS = 45; // qrTimeout da Evolution
 
 function formatPairingCode(code: string): string {
   const clean = code.replace(/[^A-Za-z0-9]/g, '');
@@ -59,6 +61,9 @@ export const WhatsAppPanel: React.FC = () => {
   const workingRef = useRef(false);
   const connectedRef = useRef(false);
   const lastStartRef = useRef(0);
+  const missesRef = useRef(0);
+  const lastCodeRef = useRef<string | null>(null);
+  const [codeAge, setCodeAge] = useState(0);
 
   const redirectIfUnauthorized = (res: Response) => {
     if (res.status === 401 || res.status === 403) {
@@ -71,6 +76,10 @@ export const WhatsAppPanel: React.FC = () => {
   /** Aplica a resposta ao estado sem apagar um QR/código válido quando a resposta vier vazia. */
   const applyStatus = useCallback((json: WhatsAppStatus) => {
     connectedRef.current = json.connected;
+    if (json.pairingCode && json.pairingCode !== lastCodeRef.current) {
+      lastCodeRef.current = json.pairingCode;
+      setCodeAge(0);
+    }
     setStatus((prev) => {
       if (json.connected) return json;
       return {
@@ -123,8 +132,15 @@ export const WhatsAppPanel: React.FC = () => {
       if (redirectIfUnauthorized(res) || !res.ok) return;
       const json = (await res.json()) as WhatsAppStatus;
       if (json.needsStart) {
-        // Sessão caiu (limite de QR atingido, logout...). Reinicia sozinho, no máximo 1x a cada 20s.
-        if (Date.now() - lastStartRef.current > AUTO_RESTART_MIN_GAP_MS) {
+        // Sessão caiu (limite de QR atingido, logout...). Só reinicia se continuar fechada por várias
+        // leituras seguidas: logo após o iPhone digitar o código a Evolution reconecta sozinha e um
+        // reinício aqui derrubaria o pareamento que acabou de funcionar.
+        missesRef.current += 1;
+        if (
+          missesRef.current >= AUTO_RESTART_MIN_MISSES &&
+          Date.now() - lastStartRef.current > AUTO_RESTART_MIN_GAP_MS
+        ) {
+          missesRef.current = 0;
           const url = pairNumber ? null : '/api/admin/whatsapp?action=connect';
           if (url) runStart(url);
           else
@@ -136,6 +152,7 @@ export const WhatsAppPanel: React.FC = () => {
         }
         return;
       }
+      missesRef.current = 0;
       applyStatus(json);
     } catch {
       // falha transitória: tenta no próximo ciclo
@@ -145,6 +162,12 @@ export const WhatsAppPanel: React.FC = () => {
   useEffect(() => {
     runStart('/api/admin/whatsapp?action=connect', undefined, { initial: true });
   }, [runStart]);
+
+  useEffect(() => {
+    if (status?.connected) return;
+    const tick = setInterval(() => setCodeAge((a) => a + 1), 1000);
+    return () => clearInterval(tick);
+  }, [status?.connected]);
 
   useEffect(() => {
     if (status?.connected) return;
@@ -314,8 +337,9 @@ export const WhatsAppPanel: React.FC = () => {
                   </div>
                   {usedNumber && (
                     <p className="text-[11px] text-center text-[#D5D0CC]/70">
-                      Código gerado para {formatPhone(usedNumber)}. Ele troca sozinho a cada ~20 segundos — use sempre o
-                      que estiver na tela.
+                      Código gerado para {formatPhone(usedNumber)}. Só vale o código que está na tela e ele troca a cada
+                      ~{CODE_ROTATION_SECONDS}s (este está no ar há {codeAge}s). Digite-o logo e, se der erro, toque em
+                      &quot;Gerar código&quot; de novo.
                     </p>
                   )}
                 </div>
