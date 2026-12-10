@@ -241,29 +241,38 @@ export const WhatsAppPanel: React.FC = () => {
               </p>
             )}
 
-            {status.pairingCode && (
-              <div className="rounded-xl bg-[#141213] border border-[#D4AF37]/30 p-4 text-center space-y-2">
-                <p className="text-[11px] uppercase tracking-widest text-[#C08478]">
-                  Alternativa pelo próprio iPhone ({status.officialNumber || '5555999289056'})
-                </p>
-                <div className="flex items-center justify-center gap-3">
-                  <p className="font-mono text-2xl tracking-[0.25em] text-[#D4AF37]">
+            <div className="rounded-xl bg-[#141213] border border-[#D4AF37]/30 p-4 text-center space-y-2.5">
+              <p className="text-xs font-semibold uppercase tracking-wider text-[#D4AF37]">
+                Usando iPhone? Conecte pelo Código de 8 Dígitos
+              </p>
+              <p className="text-[11px] text-[#C08478]">
+                Número oficial: {status.officialNumber || '5555999289056'}
+              </p>
+
+              {status.pairingCode ? (
+                <div className="flex items-center justify-center gap-3 py-1">
+                  <p className="font-mono text-3xl sm:text-4xl font-bold tracking-[0.22em] text-[#FAF7F5]">
                     {formatPairingCode(status.pairingCode)}
                   </p>
                   <button
                     type="button"
                     onClick={() => handleCopyPairingCode(status.pairingCode!)}
-                    className="p-2 rounded-lg border border-[#272425] text-[#D5D0CC] hover:text-[#D4AF37] hover:border-[#D4AF37]/40 transition"
+                    className="p-2.5 rounded-lg border border-[#272425] text-[#D5D0CC] hover:text-[#D4AF37] hover:border-[#D4AF37]/40 transition"
                     aria-label="Copiar código de pareamento"
                   >
                     {copiedCode ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
                   </button>
                 </div>
-                <p className="text-[11px] text-[#D5D0CC]/70">
-                  No WhatsApp do celular: Aparelhos conectados → Conectar um aparelho → Conectar com número de telefone.
+              ) : (
+                <p className="text-xs text-[#D5D0CC]/80 py-1">
+                  Código ainda não gerado nesta tentativa. Toque abaixo em &quot;Gerar Novo QR Code&quot; para solicitar o código de 8 dígitos.
                 </p>
-              </div>
-            )}
+              )}
+
+              <p className="text-[11px] text-[#D5D0CC]/80 leading-relaxed">
+                No iPhone: WhatsApp → Configurações → Aparelhos conectados → Conectar um aparelho → toque em &apos;Conectar com número de telefone&apos; na parte inferior e digite este código.
+              </p>
+            </div>
 
             <button
               onClick={() => load('reset')}
