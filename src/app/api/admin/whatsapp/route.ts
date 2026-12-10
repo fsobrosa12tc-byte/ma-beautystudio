@@ -6,7 +6,11 @@ export const dynamic = 'force-dynamic';
 
 const DEFAULT_SITE_URL = 'https://ma-beautystudio-theta.vercel.app';
 
-function getOfficialPhone(): string {
+function getOfficialPhone(requestedNumber?: string | null): string {
+  const requestedDigits = (requestedNumber || '').replace(/\D/g, '');
+  if (requestedDigits.length >= 12 && requestedDigits.length <= 13) {
+    return requestedDigits;
+  }
   const raw =
     process.env.OWNER_WHATSAPP_NUMBER ||
     process.env.OWNER_PHONE_NUMBER ||
@@ -157,11 +161,8 @@ async function resetInstanceForFreshQr(missingInstance: boolean): Promise<void> 
   }
 }
 
-async function fetchConnectQrAndPairing(instance: string, withPairingNumber: boolean) {
-  const officialNumber = getOfficialPhone();
-  const connectPath = withPairingNumber
-    ? `/instance/connect/${instance}?number=${encodeURIComponent(officialNumber)}`
-    : `/instance/connect/${instance}`;
+async function fetchConnectQrAndPairing(instance: string, targetNumber: string) {
+  const connectPath = `/instance/connect/${instance}?number=${encodeURIComponent(targetNumber)}`;
 
   const connect = await evolutionFetch(connectPath);
   if (!connect.ok) {
@@ -178,7 +179,7 @@ async function fetchConnectQrAndPairing(instance: string, withPairingNumber: boo
   const pairingCode: string | null = connect.json?.pairingCode || connect.json?.qrcode?.pairingCode || null;
 
   // Caso ?number= retorne apenas pairingCode sem base64, busca também o QR Code limpo
-  if (!base64 && withPairingNumber) {
+  if (!base64) {
     const qrOnly = await evolutionFetch(`/instance/connect/${instance}`);
     if (qrOnly.ok) {
       base64 = qrOnly.json?.base64 || qrOnly.json?.qrcode?.base64;
@@ -203,8 +204,8 @@ async function fetchConnectQrAndPairing(instance: string, withPairingNumber: boo
 
 /**
  * GET /api/admin/whatsapp
- *  - ?poll=1: apenas consulta o estado e garante o webhook (não gera novo QR).
- *  - ?reset=1 ou padrão quando desconectado: se não estiver 'open', faz reset limpo + connect.
+ *  - ?action=status (ou ?poll=1): consulta SOMENTE connectionState (nunca chama /instance/connect).
+ *  - ?action=connect (ou padrão): se desconectado, faz reset limpo + /instance/connect?number=...
  */
 export async function GET(req: NextRequest) {
   const auth = await requireAdminApi();
@@ -215,13 +216,23 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Evolution API não configurada no servidor' }, { status: 500 });
   }
 
-  const officialNumber = getOfficialPhone();
-  const isPoll = req.nextUrl.searchParams.get('poll') === '1';
+  const actionParam = req.nextUrl.searchParams.get('action');
+  const isStatusOnly = actionParam === 'status' || req.nextUrl.searchParams.get('poll') === '1';
   const forceReset = req.nextUrl.searchParams.get('reset') === '1';
+  const officialNumber = getOfficialPhone(req.nextUrl.searchParams.get('number'));
 
   try {
     const { state, missingInstance } = await getState();
     const checkedAt = new Date().toISOString();
+
+    if (isStatusOnly) {
+      return NextResponse.json({
+        connected: state === 'open',
+        state,
+        checkedAt,
+        officialNumber,
+      });
+    }
 
     if (state === 'open' && !forceReset) {
       const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
@@ -234,21 +245,10 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    if (isPoll) {
-      const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-      return NextResponse.json({
-        connected: false,
-        state,
-        checkedAt,
-        webhookSynced,
-        officialNumber,
-      });
-    }
-
-    // Reset limpo da instância (logout + restart + webhook) antes de gerar novo QR Code
+    // Reset limpo da instância (logout + restart + webhook) antes de gerar novo QR Code / Pairing Code
     await resetInstanceForFreshQr(missingInstance);
     const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-    const connectData = await fetchConnectQrAndPairing(instance, true);
+    const connectData = await fetchConnectQrAndPairing(instance, officialNumber);
 
     if (!connectData.ok) {
       return NextResponse.json(
@@ -294,15 +294,15 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Evolution API não configurada no servidor' }, { status: 500 });
   }
 
-  let body: { action?: string } = {};
+  let body: { action?: string; number?: string } = {};
   try {
-    body = (await req.json()) as { action?: string };
+    body = (await req.json()) as { action?: string; number?: string };
   } catch {
     // corpo vazio mantém ação padrão 'logout'
   }
 
   const action = body?.action || 'logout';
-  const officialNumber = getOfficialPhone();
+  const officialNumber = getOfficialPhone(body?.number);
 
   try {
     if (action === 'reset' || action === 'connect') {
@@ -316,7 +316,7 @@ export async function POST(req: NextRequest) {
 
       await resetInstanceForFreshQr(missingInstance);
       const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-      const connectData = await fetchConnectQrAndPairing(instance, true);
+      const connectData = await fetchConnectQrAndPairing(instance, officialNumber);
 
       if (!connectData.ok) {
         return NextResponse.json(
