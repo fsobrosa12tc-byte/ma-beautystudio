@@ -1,39 +1,34 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/admin-auth';
 import { STUDIO_CONFIG } from '@/lib/constants';
+import { alternatePhone, normalizePhone } from '@/lib/whatsapp-phone';
 
 export const dynamic = 'force-dynamic';
+// O reset da sessão encadeia várias chamadas à Evolution (logout, espera, connect, polling do QR).
+// Sem isto a Vercel corta a função em ~10s e o painel mostra "não foi possível falar com o servidor".
+export const maxDuration = 60;
 
 const DEFAULT_SITE_URL = 'https://ma-beautystudio-theta.vercel.app';
 
-function getOfficialPhone(requestedNumber?: string | null): string {
-  const requestedDigits = (requestedNumber || '').replace(/\D/g, '');
-  if (requestedDigits.length >= 12 && requestedDigits.length <= 13) {
-    return requestedDigits;
-  }
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* ------------------------------------------------------------------ */
+/* Números de telefone                                                 */
+/* ------------------------------------------------------------------ */
+
+function suggestedPhone(): string {
   const raw =
     process.env.OWNER_WHATSAPP_NUMBER ||
     process.env.OWNER_PHONE_NUMBER ||
     process.env.NEXT_PUBLIC_WHATSAPP_NUMBER ||
     STUDIO_CONFIG.whatsappNumber ||
-    '5555999289056';
-  return raw.replace(/\D/g, '') || '5555999289056';
+    '';
+  return normalizePhone(raw) || '';
 }
 
-function getWebhookConfig() {
-  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || DEFAULT_SITE_URL).trim().replace(/\/$/, '');
-  const url = `${siteUrl}/api/webhooks/evolution`;
-  return {
-    url,
-    payload: {
-      enabled: true,
-      url,
-      webhookByEvents: false,
-      webhookBase64: true,
-      events: ['MESSAGES_UPSERT'],
-    },
-  };
-}
+/* ------------------------------------------------------------------ */
+/* Evolution API                                                       */
+/* ------------------------------------------------------------------ */
 
 function evolutionConfig() {
   const rawUrl = (process.env.EVOLUTION_API_URL || '').trim().replace(/\/$/, '');
@@ -44,19 +39,22 @@ function evolutionConfig() {
   return { baseUrl, apiKey, instanceName, instance, configured: Boolean(rawUrl && apiKey) };
 }
 
-async function evolutionFetch(path: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'GET', body?: unknown) {
+async function evolutionFetch(
+  path: string,
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'GET',
+  body?: unknown,
+  timeoutMs = 8_000
+) {
   const { baseUrl, apiKey } = evolutionConfig();
   const headers: Record<string, string> = { apikey: apiKey };
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-  }
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   const res = await fetch(`${baseUrl}${path}`, {
     method,
     headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     cache: 'no-store',
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
   let json: any = null;
@@ -68,19 +66,54 @@ async function evolutionFetch(path: string, method: 'GET' | 'POST' | 'PUT' | 'DE
   return { ok: res.ok, status: res.status, json, rawText: text };
 }
 
+function logErr(label: string, r: { status: number; json: any; rawText: string }) {
+  console.error('[ADMIN WHATSAPP ERROR]', `${label} HTTP ${r.status}`, r.json || r.rawText);
+}
+
 async function getState(): Promise<{ state: string; missingInstance: boolean }> {
   const { instance } = evolutionConfig();
   const r = await evolutionFetch(`/instance/connectionState/${instance}`);
   if (!r.ok) {
-    console.error('[ADMIN WHATSAPP ERROR]', `GET /instance/connectionState/${instance} HTTP ${r.status}`, r.json || r.rawText);
-    if (r.status === 404) {
-      return { state: 'missing', missingInstance: true };
-    }
+    logErr(`GET /instance/connectionState/${instance}`, r);
+    if (r.status === 404) return { state: 'missing', missingInstance: true };
     throw new Error(`connectionState HTTP ${r.status}`);
   }
+  return { state: r.json?.instance?.state || r.json?.state || 'unknown', missingInstance: false };
+}
+
+/* ------------------------------------------------------------------ */
+/* Webhook                                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * URL do webhook que a Dorothy recebe. Se EVOLUTION_WEBHOOK_SECRET existir, o segredo vai na URL:
+ * o webhook rejeita (401) qualquer chamada sem ele e, antes, este painel regravava a URL sem o
+ * segredo — o WhatsApp conectava, mas a Dorothy nunca recebia mensagens.
+ */
+function buildWebhookUrl(): string {
+  const base = (
+    process.env.EVOLUTION_WEBHOOK_PUBLIC_URL ||
+    process.env.NEXT_PUBLIC_SITE_URL ||
+    DEFAULT_SITE_URL
+  )
+    .trim()
+    .replace(/\/$/, '');
+  const url = `${base}/api/webhooks/evolution`;
+  const secret = (process.env.EVOLUTION_WEBHOOK_SECRET || '').trim();
+  return secret ? `${url}?secret=${encodeURIComponent(secret)}` : url;
+}
+
+function getWebhookConfig() {
+  const url = buildWebhookUrl();
   return {
-    state: r.json?.instance?.state || r.json?.state || 'unknown',
-    missingInstance: false,
+    url,
+    payload: {
+      enabled: true,
+      url,
+      webhookByEvents: false,
+      webhookBase64: true,
+      events: ['MESSAGES_UPSERT'],
+    },
   };
 }
 
@@ -104,17 +137,14 @@ async function ensureEvolutionWebhookConfigured(instance: string): Promise<boole
   try {
     const { url, payload } = getWebhookConfig();
     const current = await evolutionFetch(`/webhook/find/${instance}`);
-    if (current.ok && isWebhookMatching(current.json, url)) {
-      return true;
-    }
+    if (current.ok && isWebhookMatching(current.json, url)) return true;
 
     let setRes = await evolutionFetch(`/webhook/set/${instance}`, 'POST', payload);
     if (!setRes.ok && setRes.status === 400) {
       setRes = await evolutionFetch(`/webhook/set/${instance}`, 'POST', { webhook: payload });
     }
-
     if (!setRes.ok) {
-      console.error('[ADMIN WHATSAPP ERROR]', `POST /webhook/set/${instance} HTTP ${setRes.status}`, setRes.json || setRes.rawText);
+      logErr(`POST /webhook/set/${instance}`, setRes);
       return false;
     }
     return true;
@@ -124,88 +154,179 @@ async function ensureEvolutionWebhookConfigured(instance: string): Promise<boole
   }
 }
 
-/**
- * Reset limpo da instância antes de gerar um novo QR Code:
- * 1) DELETE /instance/logout (ignora 400/404 se já deslogada)
- * 2) POST /instance/restart (fallback PUT se necessário; ou cria instância se 404)
- * 3) Garante webhook /api/webhooks/evolution com MESSAGES_UPSERT
- */
-async function resetInstanceForFreshQr(missingInstance: boolean): Promise<void> {
-  const { instance, instanceName } = evolutionConfig();
-  const { payload: webhookPayload } = getWebhookConfig();
+/* ------------------------------------------------------------------ */
+/* QR Code / código de pareamento                                      */
+/* ------------------------------------------------------------------ */
 
-  if (missingInstance) {
-    const createRes = await evolutionFetch('/instance/create', 'POST', {
-      instanceName,
-      integration: 'WHATSAPP-BAILEYS',
-      qrcode: true,
-      webhook: webhookPayload,
-    });
-    if (!createRes.ok) {
-      console.error('[ADMIN WHATSAPP ERROR]', `POST /instance/create HTTP ${createRes.status}`, createRes.json || createRes.rawText);
-    }
-    return;
-  }
-
-  const logoutRes = await evolutionFetch(`/instance/logout/${instance}`, 'DELETE');
-  if (!logoutRes.ok && logoutRes.status !== 400 && logoutRes.status !== 404) {
-    console.error('[ADMIN WHATSAPP ERROR]', `DELETE /instance/logout/${instance} HTTP ${logoutRes.status}`, logoutRes.json || logoutRes.rawText);
-  }
-
-  let restartRes = await evolutionFetch(`/instance/restart/${instance}`, 'POST');
-  if (!restartRes.ok && (restartRes.status === 404 || restartRes.status === 405)) {
-    restartRes = await evolutionFetch(`/instance/restart/${instance}`, 'PUT');
-  }
-  if (!restartRes.ok && restartRes.status !== 404) {
-    console.error('[ADMIN WHATSAPP ERROR]', `POST /instance/restart/${instance} HTTP ${restartRes.status}`, restartRes.json || restartRes.rawText);
-  }
+interface QrData {
+  qrCodeBase64: string | null;
+  pairingCode: string | null;
+  count: number | null;
 }
 
-async function fetchConnectQrAndPairing(instance: string, targetNumber: string) {
-  const connectPath = `/instance/connect/${instance}?number=${encodeURIComponent(targetNumber)}`;
-
-  const connect = await evolutionFetch(connectPath);
-  if (!connect.ok) {
-    console.error('[ADMIN WHATSAPP ERROR]', `GET ${connectPath} HTTP ${connect.status}`, connect.json || connect.rawText);
-    return {
-      ok: false as const,
-      status: connect.status,
-      qrCodeBase64: null as string | null,
-      pairingCode: null as string | null,
-    };
-  }
-
-  let base64: string | undefined = connect.json?.base64 || connect.json?.qrcode?.base64;
-  const pairingCode: string | null = connect.json?.pairingCode || connect.json?.qrcode?.pairingCode || null;
-
-  // Caso ?number= retorne apenas pairingCode sem base64, busca também o QR Code limpo
-  if (!base64) {
-    const qrOnly = await evolutionFetch(`/instance/connect/${instance}`);
-    if (qrOnly.ok) {
-      base64 = qrOnly.json?.base64 || qrOnly.json?.qrcode?.base64;
-    } else {
-      console.error('[ADMIN WHATSAPP ERROR]', `GET /instance/connect/${instance} HTTP ${qrOnly.status}`, qrOnly.json || qrOnly.rawText);
-    }
-  }
-
-  const qrCodeBase64 = base64
-    ? base64.startsWith('data:')
-      ? base64
-      : `data:image/png;base64,${base64}`
-    : null;
-
+function parseQr(json: any): QrData {
+  const src = json?.qrcode && typeof json.qrcode === 'object' ? json.qrcode : json;
+  const base64: string | undefined = src?.base64 || json?.base64;
+  const pairingCode: string | null = src?.pairingCode || json?.pairingCode || null;
   return {
-    ok: true as const,
-    status: connect.status,
-    qrCodeBase64,
+    qrCodeBase64: base64 ? (base64.startsWith('data:') ? base64 : `data:image/png;base64,${base64}`) : null,
     pairingCode,
+    count: typeof src?.count === 'number' ? src.count : null,
   };
 }
 
 /**
+ * Lê o QR/código em cache da instância. SÓ É SEGURO com a instância em `connecting`:
+ * nesse estado a Evolution apenas devolve o que já gerou. Em `close`, um connect sem número
+ * criaria uma sessão nova SEM código de pareamento.
+ */
+async function readCachedQr(instance: string): Promise<QrData> {
+  const r = await evolutionFetch(`/instance/connect/${instance}`);
+  if (!r.ok) {
+    logErr(`GET /instance/connect/${instance}`, r);
+    return { qrCodeBase64: null, pairingCode: null, count: null };
+  }
+  return parseQr(r.json);
+}
+
+/** Aguarda a instância chegar a um dos estados. */
+async function waitForState(targets: string[], timeoutMs: number): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let last = 'unknown';
+  while (Date.now() < deadline) {
+    try {
+      last = (await getState()).state;
+      if (targets.includes(last)) return last;
+    } catch {
+      // tenta de novo
+    }
+    await sleep(1_000);
+  }
+  return last;
+}
+
+/** Espera a Evolution gerar o QR (e o código, quando pedido). O QR demora alguns segundos após o connect. */
+async function pollQr(instance: string, needPairing: boolean, budgetMs = 14_000): Promise<QrData> {
+  const deadline = Date.now() + budgetMs;
+  let best: QrData = { qrCodeBase64: null, pairingCode: null, count: null };
+  while (Date.now() < deadline) {
+    const { state } = await getState().catch(() => ({ state: 'unknown' }));
+    if (state === 'open') return best;
+    if (state === 'connecting') {
+      best = await readCachedQr(instance);
+      if (best.qrCodeBase64 && (!needPairing || best.pairingCode)) return best;
+    }
+    await sleep(1_500);
+  }
+  return best;
+}
+
+/**
+ * Inicia uma sessão nova.
+ *
+ * Regra da Evolution (instance.controller.ts → connectToWhatsapp):
+ *   - estado `connecting`: devolve o QR em cache e IGNORA `?number=` → nunca gera código de 8 dígitos;
+ *   - estado `close`: cria o socket já com o número → gera QR + código de pareamento.
+ * Por isso o caminho é: logout → esperar `close` → connect?number=. Não usamos /instance/restart,
+ * pois ele reconecta SEM número e o código de pareamento nunca aparece.
+ */
+async function startFreshSession(opts: {
+  state: string;
+  missingInstance: boolean;
+  number: string | null;
+}): Promise<{ created: boolean }> {
+  const { instance, instanceName } = evolutionConfig();
+  const { payload: webhookPayload } = getWebhookConfig();
+
+  const create = async () => {
+    const res = await evolutionFetch('/instance/create', 'POST', {
+      instanceName,
+      integration: 'WHATSAPP-BAILEYS',
+      qrcode: true,
+      ...(opts.number ? { number: opts.number } : {}),
+      webhook: {
+        ...webhookPayload,
+        // formato aceito pelo DTO de criação da v2
+        byEvents: webhookPayload.webhookByEvents,
+        base64: webhookPayload.webhookBase64,
+      },
+    });
+    if (!res.ok) logErr('POST /instance/create', res);
+    return res.ok;
+  };
+
+  if (opts.missingInstance) {
+    await create();
+    return { created: true };
+  }
+
+  if (opts.state !== 'close') {
+    const logoutRes = await evolutionFetch(`/instance/logout/${instance}`, 'DELETE');
+    if (!logoutRes.ok && logoutRes.status !== 400 && logoutRes.status !== 404) {
+      logErr(`DELETE /instance/logout/${instance}`, logoutRes);
+    }
+    const reached = await waitForState(['close'], 10_000);
+    if (reached !== 'close') {
+      // O logout não derrubou a sessão: recria a instância do zero (já com o número).
+      const del = await evolutionFetch(`/instance/delete/${instance}`, 'DELETE');
+      if (!del.ok && del.status !== 404) logErr(`DELETE /instance/delete/${instance}`, del);
+      await sleep(1_500);
+      await create();
+      return { created: true };
+    }
+  }
+
+  const path = `/instance/connect/${instance}${opts.number ? `?number=${encodeURIComponent(opts.number)}` : ''}`;
+  const connect = await evolutionFetch(path, 'GET', undefined, 10_000);
+  if (!connect.ok) logErr(`GET ${path}`, connect);
+  return { created: false };
+}
+
+async function startAndCollect(number: string | null, state: string, missingInstance: boolean) {
+  const { instance } = evolutionConfig();
+  await startFreshSession({ state, missingInstance, number });
+  const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
+  const qr = await pollQr(instance, Boolean(number));
+  return { webhookSynced, qr };
+}
+
+/* ------------------------------------------------------------------ */
+/* Respostas                                                           */
+/* ------------------------------------------------------------------ */
+
+function payload(extra: Record<string, unknown>) {
+  return {
+    checkedAt: new Date().toISOString(),
+    suggestedNumber: suggestedPhone(),
+    ...extra,
+  };
+}
+
+function qrResponse(state: string, number: string | null, webhookSynced: boolean | undefined, qr: QrData) {
+  const failed = !qr.qrCodeBase64 && !qr.pairingCode;
+  return NextResponse.json(
+    payload({
+      connected: false,
+      state,
+      webhookSynced,
+      number,
+      alternateNumber: number ? alternatePhone(number) : null,
+      qrCodeBase64: qr.qrCodeBase64,
+      pairingCode: qr.pairingCode,
+      ...(failed
+        ? { error: 'A Evolution API não gerou o QR Code a tempo. Aguarde alguns segundos e tente novamente.' }
+        : {}),
+    }),
+    { status: failed ? 502 : 200 }
+  );
+}
+
+/**
  * GET /api/admin/whatsapp
- *  - ?action=status (ou ?poll=1): consulta SOMENTE connectionState (nunca chama /instance/connect).
- *  - ?action=connect (ou padrão): se desconectado, faz reset limpo + /instance/connect?number=...
+ *  - ?action=status  → apenas connectionState
+ *  - ?action=qr      → QR/código atuais em cache (somente leitura; seguro para polling)
+ *  - ?action=connect → (padrão) se desconectado e SEM sessão ativa, inicia uma; se já estiver
+ *                      `connecting`, só devolve o QR atual (NÃO derruba quem está escaneando)
  */
 export async function GET(req: NextRequest) {
   const auth = await requireAdminApi();
@@ -216,64 +337,43 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Evolution API não configurada no servidor' }, { status: 500 });
   }
 
-  const actionParam = req.nextUrl.searchParams.get('action');
-  const isStatusOnly = actionParam === 'status' || req.nextUrl.searchParams.get('poll') === '1';
-  const forceReset = req.nextUrl.searchParams.get('reset') === '1';
-  const officialNumber = getOfficialPhone(req.nextUrl.searchParams.get('number'));
+  const params = req.nextUrl.searchParams;
+  const action = params.get('poll') === '1' ? 'status' : params.get('action') || 'connect';
 
   try {
     const { state, missingInstance } = await getState();
-    const checkedAt = new Date().toISOString();
 
-    if (isStatusOnly) {
-      return NextResponse.json({
-        connected: state === 'open',
-        state,
-        checkedAt,
-        officialNumber,
-      });
+    if (action === 'status') {
+      return NextResponse.json(payload({ connected: state === 'open', state }));
     }
 
-    if (state === 'open' && !forceReset) {
+    if (state === 'open') {
+      // Também no polling: é aqui que o painel descobre que o iPhone terminou de parear.
       const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-      return NextResponse.json({
-        connected: true,
-        state,
-        checkedAt,
-        webhookSynced,
-        officialNumber,
-      });
+      return NextResponse.json(payload({ connected: true, state, webhookSynced }));
     }
 
-    // Reset limpo da instância (logout + restart + webhook) antes de gerar novo QR Code / Pairing Code
-    await resetInstanceForFreshQr(missingInstance);
-    const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-    const connectData = await fetchConnectQrAndPairing(instance, officialNumber);
-
-    if (!connectData.ok) {
+    if (state === 'connecting') {
+      const qr = await readCachedQr(instance);
       return NextResponse.json(
-        {
+        payload({
           connected: false,
           state,
-          checkedAt,
-          webhookSynced,
-          officialNumber,
-          error: `Falha ao gerar QR Code (HTTP ${connectData.status})`,
-        },
-        { status: 502 }
+          qrCodeBase64: qr.qrCodeBase64,
+          pairingCode: qr.pairingCode,
+          count: qr.count,
+        })
       );
     }
 
-    return NextResponse.json({
-      connected: false,
-      state,
-      checkedAt,
-      webhookSynced,
-      officialNumber,
-      qrCodeBase64: connectData.qrCodeBase64,
-      pairingCode: connectData.pairingCode,
-    });
-  } catch (err: any) {
+    // close / missing
+    if (action === 'qr') {
+      return NextResponse.json(payload({ connected: false, state, needsStart: true }));
+    }
+
+    const { webhookSynced, qr } = await startAndCollect(null, state, missingInstance);
+    return qrResponse(state, null, webhookSynced, qr);
+  } catch (err) {
     console.error('[ADMIN WHATSAPP ERROR]', 'GET /api/admin/whatsapp:', err);
     return NextResponse.json({ error: 'Falha ao consultar a Evolution API' }, { status: 502 });
   }
@@ -281,9 +381,9 @@ export async function GET(req: NextRequest) {
 
 /**
  * POST /api/admin/whatsapp
- * Suporta:
- * - { action: "reset" | "connect" }: verifica connectionState; se != 'open', faz logout/restart/webhook e retorna novo QR + pairingCode.
- * - { action: "logout" } (padrão sem body): desconecta o aparelho atual.
+ *  - { action: "pair", number }  → sessão nova COM o número informado (QR + código de 8 dígitos)
+ *  - { action: "reset" | "connect" } → sessão nova só com QR
+ *  - { action: "logout" } (padrão) → desconecta o aparelho atual
  */
 export async function POST(req: NextRequest) {
   const auth = await requireAdminApi();
@@ -300,56 +400,38 @@ export async function POST(req: NextRequest) {
   } catch {
     // corpo vazio mantém ação padrão 'logout'
   }
-
   const action = body?.action || 'logout';
-  const officialNumber = getOfficialPhone(body?.number);
 
   try {
-    if (action === 'reset' || action === 'connect') {
-      const { state, missingInstance } = await getState();
-      const checkedAt = new Date().toISOString();
+    if (action === 'pair' || action === 'reset' || action === 'connect') {
+      let number: string | null = null;
+      if (action === 'pair') {
+        number = normalizePhone(body?.number);
+        if (!number) {
+          return NextResponse.json(
+            { error: 'Número inválido. Digite o número do WhatsApp do iPhone com DDD, ex.: (55) 99928-9056.' },
+            { status: 400 }
+          );
+        }
+      }
 
+      const { state, missingInstance } = await getState();
       if (state === 'open' && action === 'connect') {
         const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-        return NextResponse.json({ connected: true, state, checkedAt, webhookSynced, officialNumber });
+        return NextResponse.json(payload({ connected: true, state, webhookSynced }));
       }
 
-      await resetInstanceForFreshQr(missingInstance);
-      const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-      const connectData = await fetchConnectQrAndPairing(instance, officialNumber);
-
-      if (!connectData.ok) {
-        return NextResponse.json(
-          {
-            connected: false,
-            state,
-            checkedAt,
-            webhookSynced,
-            officialNumber,
-            error: `Falha ao gerar QR Code após reset (HTTP ${connectData.status})`,
-          },
-          { status: 502 }
-        );
-      }
-
-      return NextResponse.json({
-        connected: false,
-        state,
-        checkedAt,
-        webhookSynced,
-        officialNumber,
-        qrCodeBase64: connectData.qrCodeBase64,
-        pairingCode: connectData.pairingCode,
-      });
+      const { webhookSynced, qr } = await startAndCollect(number, state, missingInstance);
+      return qrResponse(state, number, webhookSynced, qr);
     }
 
     const r = await evolutionFetch(`/instance/logout/${instance}`, 'DELETE');
     if (!r.ok && r.status !== 400 && r.status !== 404) {
-      console.error('[ADMIN WHATSAPP ERROR]', `DELETE /instance/logout/${instance} HTTP ${r.status}`, r.json || r.rawText);
+      logErr(`DELETE /instance/logout/${instance}`, r);
       return NextResponse.json({ error: `Falha ao desconectar (HTTP ${r.status})` }, { status: 502 });
     }
     return NextResponse.json({ success: true });
-  } catch (err: any) {
+  } catch (err) {
     console.error('[ADMIN WHATSAPP ERROR]', 'POST /api/admin/whatsapp:', err);
     return NextResponse.json({ error: 'Falha ao operar a Evolution API' }, { status: 502 });
   }
