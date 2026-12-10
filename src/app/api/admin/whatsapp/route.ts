@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/admin-auth';
 import { STUDIO_CONFIG } from '@/lib/constants';
-import { alternatePhone, normalizePhone } from '@/lib/whatsapp-phone';
+import { alternatePhone, normalizePhone, preferredPairingNumber } from '@/lib/whatsapp-phone';
 
 export const dynamic = 'force-dynamic';
 // O reset da sessão encadeia várias chamadas à Evolution (logout, espera, connect, polling do QR).
@@ -79,6 +79,21 @@ async function getState(): Promise<{ state: string; missingInstance: boolean }> 
     throw new Error(`connectionState HTTP ${r.status}`);
   }
   return { state: r.json?.instance?.state || r.json?.state || 'unknown', missingInstance: false };
+}
+
+/** Número (apenas dígitos) da conta WhatsApp conectada na instância, se a Evolution informar. */
+async function fetchConnectedNumber(): Promise<string | null> {
+  try {
+    const { instanceName } = evolutionConfig();
+    const r = await evolutionFetch(`/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`);
+    if (!r.ok) return null;
+    const item = Array.isArray(r.json) ? r.json[0] : r.json;
+    const raw: unknown = item?.ownerJid || item?.owner || item?.instance?.owner || item?.number;
+    const digits = typeof raw === 'string' ? raw.split('@')[0].replace(/\D/g, '') : '';
+    return digits.length >= 10 ? digits : null;
+  } catch {
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -282,13 +297,31 @@ async function startFreshSession(opts: {
   return { created: false };
 }
 
+// Duas gerações simultâneas (duplo toque, duas abas) fazem um logout derrubar a sessão que o outro
+// acabou de criar — visto no log da Railway (LOGOUT 4s depois do connect, sem QR). Trava best-effort.
+let startInFlight = false;
+
+class BusyError extends Error {}
+
 async function startAndCollect(number: string | null, state: string, missingInstance: boolean) {
-  const { instance } = evolutionConfig();
-  await startFreshSession({ state, missingInstance, number });
-  const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-  const qr = await pollQr(instance, Boolean(number));
-  return { webhookSynced, qr };
+  if (startInFlight) throw new BusyError('busy');
+  startInFlight = true;
+  try {
+    const { instance } = evolutionConfig();
+    await startFreshSession({ state, missingInstance, number });
+    const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
+    const qr = await pollQr(instance, Boolean(number));
+    return { webhookSynced, qr };
+  } finally {
+    startInFlight = false;
+  }
 }
+
+const BUSY_RESPONSE = () =>
+  NextResponse.json(
+    { error: 'Já existe uma geração de código em andamento. Aguarde uns segundos e tente de novo.' },
+    { status: 409 }
+  );
 
 /* ------------------------------------------------------------------ */
 /* Respostas                                                           */
@@ -350,7 +383,8 @@ export async function GET(req: NextRequest) {
     if (state === 'open') {
       // Também no polling: é aqui que o painel descobre que o iPhone terminou de parear.
       const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-      return NextResponse.json(payload({ connected: true, state, webhookSynced }));
+      const connectedNumber = await fetchConnectedNumber();
+      return NextResponse.json(payload({ connected: true, state, webhookSynced, connectedNumber }));
     }
 
     if (state === 'connecting') {
@@ -374,6 +408,7 @@ export async function GET(req: NextRequest) {
     const { webhookSynced, qr } = await startAndCollect(null, state, missingInstance);
     return qrResponse(state, null, webhookSynced, qr);
   } catch (err) {
+    if (err instanceof BusyError) return BUSY_RESPONSE();
     console.error('[ADMIN WHATSAPP ERROR]', 'GET /api/admin/whatsapp:', err);
     return NextResponse.json({ error: 'Falha ao consultar a Evolution API' }, { status: 502 });
   }
@@ -406,7 +441,10 @@ export async function POST(req: NextRequest) {
     if (action === 'pair' || action === 'reset' || action === 'connect') {
       let number: string | null = null;
       if (action === 'pair') {
-        number = normalizePhone(body?.number);
+        const typed = normalizePhone(body?.number);
+        // O painel já manda a forma alternativa quando o usuário aciona "tentar sem/com o 9":
+        // nesse caso `exact` evita que a preferência automática desfaça a escolha dele.
+        number = typed && !(body as { exact?: boolean }).exact ? preferredPairingNumber(typed) : typed;
         if (!number) {
           return NextResponse.json(
             { error: 'Número inválido. Digite o número do WhatsApp do iPhone com DDD, ex.: (55) 99928-9056.' },
@@ -418,7 +456,7 @@ export async function POST(req: NextRequest) {
       const { state, missingInstance } = await getState();
       if (state === 'open' && action === 'connect') {
         const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
-        return NextResponse.json(payload({ connected: true, state, webhookSynced }));
+        return NextResponse.json(payload({ connected: true, state, webhookSynced, connectedNumber: await fetchConnectedNumber() }));
       }
 
       const { webhookSynced, qr } = await startAndCollect(number, state, missingInstance);
@@ -432,6 +470,7 @@ export async function POST(req: NextRequest) {
     }
     return NextResponse.json({ success: true });
   } catch (err) {
+    if (err instanceof BusyError) return BUSY_RESPONSE();
     console.error('[ADMIN WHATSAPP ERROR]', 'POST /api/admin/whatsapp:', err);
     return NextResponse.json({ error: 'Falha ao operar a Evolution API' }, { status: 502 });
   }

@@ -8,6 +8,7 @@ interface WhatsAppStatus {
   state?: string;
   checkedAt?: string;
   suggestedNumber?: string;
+  connectedNumber?: string | null;
   number?: string | null;
   alternateNumber?: string | null;
   qrCodeBase64?: string | null;
@@ -90,9 +91,6 @@ export const WhatsAppPanel: React.FC = () => {
         pairingCode: json.pairingCode ?? prev?.pairingCode ?? null,
       };
     });
-    if (json.suggestedNumber) {
-      setPhoneInput((cur) => cur || json.suggestedNumber!.replace(/^55/, ''));
-    }
   }, []);
 
   /** Ação que mexe na sessão (cria QR novo / código novo). Nunca roda duas ao mesmo tempo. */
@@ -112,6 +110,7 @@ export const WhatsAppPanel: React.FC = () => {
           return;
         }
         setError(null);
+        if (json.number) setPairNumber(json.number);
         applyStatus(json);
       } catch {
         setError('O servidor demorou para responder. Toque em "Gerar novo código" para tentar de novo.');
@@ -147,7 +146,7 @@ export const WhatsAppPanel: React.FC = () => {
             runStart('/api/admin/whatsapp', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ action: 'pair', number: pairNumber }),
+              body: JSON.stringify({ action: 'pair', number: pairNumber, exact: true }),
             });
         }
         return;
@@ -175,13 +174,13 @@ export const WhatsAppPanel: React.FC = () => {
     return () => clearInterval(t);
   }, [status?.connected, pollQr]);
 
-  const requestPairing = (digits: string) => {
+  const requestPairing = (digits: string, exact = false) => {
     setPairNumber(digits);
     setPhoneInput(digits.replace(/^55/, ''));
     runStart('/api/admin/whatsapp', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'pair', number: digits }),
+      body: JSON.stringify({ action: 'pair', number: digits, exact }),
     });
   };
 
@@ -256,6 +255,9 @@ export const WhatsAppPanel: React.FC = () => {
             <div className="inline-flex items-center gap-2 px-3 py-2 rounded-full bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 text-sm font-medium">
               <CheckCircle2 className="w-4 h-4" /> Concierge IA Ativo • WhatsApp Conectado
             </div>
+            {status.connectedNumber && (
+              <p className="text-xs text-[#D5D0CC]">Número conectado: {formatPhone(status.connectedNumber)}</p>
+            )}
             <p className="text-xs text-[#D5D0CC]">Última verificação: {formatTime(status.checkedAt)}</p>
             {status.webhookSynced === false && (
               <p className="text-xs text-amber-300">
@@ -293,7 +295,8 @@ export const WhatsAppPanel: React.FC = () => {
               </p>
               <p className="text-[11px] text-[#D5D0CC]/80 text-center leading-relaxed">
                 Não dá para ler um QR Code que está na tela do próprio aparelho. Digite abaixo o número do WhatsApp
-                que será conectado (o mesmo do iPhone).
+                que está no iPhone (confira em WhatsApp → Configurações → toque no seu nome). Número diferente = o
+                código é recusado.
               </p>
 
               <div className="flex gap-2">
@@ -303,7 +306,7 @@ export const WhatsAppPanel: React.FC = () => {
                     type="tel"
                     inputMode="numeric"
                     autoComplete="tel-national"
-                    placeholder="(55) 99999-9999"
+                    placeholder="(DDD) 9XXXX-XXXX"
                     value={phoneInput}
                     onChange={(e) => setPhoneInput(e.target.value)}
                     className="w-full min-h-[44px] bg-transparent text-sm text-[#FAF7F5] outline-none placeholder:text-[#D5D0CC]/40"
@@ -354,11 +357,11 @@ export const WhatsAppPanel: React.FC = () => {
               {status?.alternateNumber && pairNumber && (
                 <button
                   type="button"
-                  onClick={() => requestPairing(status.alternateNumber!)}
+                  onClick={() => requestPairing(status.alternateNumber!, true)}
                   disabled={working}
                   className="w-full min-h-[40px] rounded-lg border border-[#272425] text-[11px] text-[#D5D0CC] hover:border-[#D4AF37]/40 disabled:opacity-60"
                 >
-                  O WhatsApp não aceitou? Tentar com {formatPhone(status.alternateNumber)}
+                  Não aceitou? Tentar o outro formato: {formatPhone(status.alternateNumber)}
                 </button>
               )}
 
