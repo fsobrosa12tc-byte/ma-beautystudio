@@ -78,6 +78,70 @@ export async function listCalendarBusyIntervals(
   }
 }
 
+export interface CalendarDayEventItem {
+  id: string;
+  summary: string;
+  description: string | null;
+  startIso: string;
+  endIso: string;
+  isAllDay: boolean;
+}
+
+/**
+ * Lista todos os eventos de um dia no Google Calendar (singleEvents: true),
+ * incluindo compromissos criados manualmente pela proprietária no app Agenda.
+ */
+export async function listCalendarDayEvents(
+  timeMin: string,
+  timeMax: string,
+  timeoutMs: number = 5000
+): Promise<CalendarDayEventItem[]> {
+  const calendarId = process.env.GOOGLE_CALENDAR_ID || 'mabeatystudio@gmail.com';
+  if (!calendarId) return [];
+
+  try {
+    const calendar = getCalendarClient();
+    const res = await calendar.events.list(
+      {
+        calendarId,
+        timeMin,
+        timeMax,
+        singleEvents: true,
+        orderBy: 'startTime',
+      },
+      { timeout: timeoutMs }
+    );
+
+    const events: CalendarDayEventItem[] = [];
+    for (const event of res.data.items || []) {
+      if (!event.id || event.status === 'cancelled') continue;
+      if (event.start?.dateTime && event.end?.dateTime) {
+        events.push({
+          id: event.id,
+          summary: (event.summary || '').trim(),
+          description: event.description ? event.description.trim() : null,
+          startIso: event.start.dateTime,
+          endIso: event.end.dateTime,
+          isAllDay: false,
+        });
+      } else if (event.start?.date && event.end?.date) {
+        events.push({
+          id: event.id,
+          summary: (event.summary || '').trim(),
+          description: event.description ? event.description.trim() : null,
+          startIso: `${event.start.date}T00:00:00-03:00`,
+          endIso: `${event.start.date}T23:59:59-03:00`,
+          isAllDay: true,
+        });
+      }
+    }
+    return events;
+  } catch (err) {
+    console.warn('[GOOGLE CALENDAR] Erro ao listar eventos do dia para relatório:', err);
+    return [];
+  }
+}
+
 export interface TimeSlot {
   start: string;
   end: string;
