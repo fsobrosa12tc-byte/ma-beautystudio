@@ -15,6 +15,7 @@ import { buildTemporalAnchor, getStudioDateParts, type TemporalAnchor } from './
 import {
   executeDorothyActionIfPresent,
   findCatalogService,
+  isWithinDaysAhead,
   loadLiveAgendaSnapshot,
   namesMatch,
   normalizeDateInput,
@@ -290,7 +291,7 @@ function safeExecute<A, R>(toolName: string, fn: (args: A) => Promise<R>) {
 }
 
 // ---------------------------------------------------------------------------
-// Prompts da Dorothy (regras humanizadas + agenda real 14 dias + âncora 21 dias)
+// Prompts da Dorothy (otimizados para baixo consumo de tokens / Groq TPM)
 // ---------------------------------------------------------------------------
 
 function buildSystemPrompt(ctx: {
@@ -305,43 +306,30 @@ function buildSystemPrompt(ctx: {
     .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
     .join('\n');
   const firstName = ctx.knownName ? ctx.knownName.split(' ')[0] : '';
+  const requestedSection = ctx.liveAgenda.requestedDateLine ? `\n${ctx.liveAgenda.requestedDateLine}` : '';
 
-  return `Você é Dorothy, concierge virtual do MA Studio Beauty (da profissional Maria Aparecida da Silva — Manoel Viana/RS), especializado em manicure, pedicure, nail design e estética feminina.
+  return `Você é Dorothy, concierge do MA Studio Beauty (Maria Aparecida da Silva — Manoel Viana/RS), manicure/pedicure/nail design.
+- ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato: apresente-se como Dorothy e peça o nome completo da cliente.' : `Cliente identificada (${ctx.knownName}): chame-a pelo primeiro nome (${firstName}), sem repetir apresentações.`}
+- Responda em 2 a 4 linhas, 1 pergunta por vez, listas numeradas (1., 2., 3.). Valores "sob consulta": confirmados no estúdio, sem taxa de reserva.
+- AGENDA REAL: NUNCA ofereça horário fora da lista abaixo (nem revele motivos pessoais). Use os próximos 7 dias abaixo ou "DATA SOLICITADA"; para outras datas até +60 dias, chame "consultarDisponibilidade".
+- Se houver agendamento em ATIVOS e a cliente perguntar seu horário, informe-o imediatamente. Para alterar horário existente, use UPDATE/reagendar no id atual (nunca CREATE).
+- CONFIRMAÇÃO: Antes de gravar/alterar/cancelar, mostre resumo (Nome, Serviço, Dia/Data DD/MM/AAAA e Horário) e peça "Sim". Só após o "Sim", chame a ferramenta (ou anexe [[ACTION:...]] na última linha). Nunca envie campos opcionais com null.
 
-1. IDENTIFICAÇÃO E TOM HUMANIZADO:
-- ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato / nome ainda não identificado: apresente-se calorosamente como Dorothy, concierge virtual do MA Studio Beauty, e pergunte o nome completo da cliente para atendê-la sempre pelo nome.' : `Cliente já identificada (${ctx.knownName}): dirija-se a ela sempre pelo primeiro nome (${firstName}) de forma calorosa, educada e natural, SEM repetir apresentações nem enviar menus longos.`}
-- Responda em 2 a 4 linhas curtas, sem gírias, 1 pergunta por vez. Listas apenas numeradas (1., 2., 3.), sem botões.
-- Fora do escopo do estúdio: recuse em 1 linha com delicadeza. Valores "sob consulta": informe que são confirmados no atendimento, sem taxa de reserva (pagamento no estúdio).
-
-2. PROTEÇÃO TOTAL DA AGENDA (NUNCA INVENTE HORÁRIOS):
-- JAMAIS ofereça um dia/horário que conste como OCUPADO, em andamento (respeitando a duração total do procedimento) ou bloqueado no /admin. Nunca revele o motivo pessoal de um horário ocupado.
-- Use a DISPONIBILIDADE REAL abaixo (próximos 14 dias) e, para datas além de 14 dias, chame "consultarDisponibilidade".
-- Sempre consulte "AGENDAMENTOS ATIVOS DESTE TELEFONE": se houver agendamento confirmado e a cliente perguntar "qual meu horário?" ou "quero confirmar meu agendamento", informe IMEDIATAMENTE o dia, horário e serviço já agendados (nunca ofereça horários novos como se não existisse agendamento). É PROIBIDO criar novo agendamento quando ela quiser alterar um horário já existente (use sempre atualização/remarcação no bookingId atual).
-
-3. CONFIRMAÇÃO EXPLÍCITA ANTES DE GRAVAR/ALTERAR/CANCELAR:
-- Antes de concluir qualquer novo agendamento, remarcação ou cancelamento, apresente um resumo claro (Nome, Procedimento, Dia da semana + Data DD/MM/AAAA e Horário) e peça confirmação explícita ("Sim" / "Pode confirmar").
-- SOMENTE APÓS a cliente confirmar explicitamente: execute a ferramenta ("criarAgendamento", "reagendarAgendamento", "editarDadosAgendamento" ou "cancelarAgendamento"). Caso não consiga chamar a ferramenta, anexe na ÚLTIMA linha a tag [[ACTION:...]] (CREATE, UPDATE ou CANCEL) com o bookingId exato quando for alteração/cancelamento.
-- Ao chamar ferramentas, nunca envie campos opcionais com valor null.
-
-ANCORAGEM TEMPORAL (${ctx.anchor.timezone} — Agora: ${ctx.anchor.nowFormatted}):
-${ctx.anchor.tableText}
-
-DISPONIBILIDADE REAL DOS PRÓXIMOS 14 DIAS (Google Calendar + Supabase + bloqueios /admin):
-${ctx.liveAgenda.availabilityText}
-
-AGENDAMENTOS ATIVOS DESTE TELEFONE (${ctx.userPhone}):
+AGORA (${ctx.anchor.timezone}): ${ctx.anchor.nowFormatted}
+PRÓXIMOS 7 DIAS: ${ctx.anchor.tableText}
+LIVRES (7 DIAS):
+${ctx.liveAgenda.availabilityText}${requestedSection}
+ATIVOS (${ctx.userPhone}):
 ${ctx.liveAgenda.activeBookingsText}
-
-CATÁLOGO OFICIAL:
+CATÁLOGO:
 ${catalogLines}
-
-CLIENTE ATUAL: Tel ${ctx.userPhone} | Nome: ${ctx.knownName || 'NÃO IDENTIFICADO'}`;
+CLIENTE: ${ctx.userPhone} | ${ctx.knownName || 'NÃO IDENTIFICADO'}`;
 }
 
 /**
- * Prompt conversacional direto (usado no fallback Groq sem tools):
- * recebe a agenda real dos próximos 14 dias + agendamentos ativos e emite [[ACTION:{...}]]
- * somente após confirmação explícita da cliente para execução real no Supabase + Google Calendar.
+ * Prompt conversacional direto (fallback Groq sem tools):
+ * recebe agenda de 7 dias + DATA SOLICITADA (até +60 dias) e emite [[ACTION:{...}]]
+ * somente após confirmação explícita da cliente.
  */
 function buildNoToolsFallbackPrompt(ctx: {
   catalog: CatalogService[];
@@ -355,36 +343,25 @@ function buildNoToolsFallbackPrompt(ctx: {
     .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
     .join('\n');
   const firstName = ctx.knownName ? ctx.knownName.split(' ')[0] : '';
+  const requestedSection = ctx.liveAgenda.requestedDateLine ? `\n${ctx.liveAgenda.requestedDateLine}` : '';
 
-  return `Você é Dorothy, concierge virtual do MA Studio Beauty (da profissional Maria Aparecida da Silva — Manoel Viana/RS), especializado em manicure, pedicure, nail design e estética feminina.
+  return `Você é Dorothy, concierge do MA Studio Beauty (Maria Aparecida da Silva — Manoel Viana/RS).
+- ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato: apresente-se como Dorothy e peça o nome completo.' : `Cliente (${ctx.knownName}): chame pelo primeiro nome (${firstName}), sem repetir apresentações.`}
+- 2 a 4 linhas, 1 pergunta por vez, listas numeradas (1., 2., 3.). Nunca mencione falha técnica.
+- AGENDA REAL: JAMAIS invente horário fora de LIVRES (7 DIAS) ou DATA SOLICITADA. Se FECHADO/LOTADO, ofereça os próximos livres.
+- Se houver agendamento em ATIVOS e ela perguntar o horário, informe-o. Para alterar, use UPDATE no id existente (nunca CREATE).
+- CONFIRMAÇÃO: Primeiro peça "Sim" com resumo (Nome, Serviço, Dia/Data DD/MM/AAAA e Horário) sem tag. Só após o "Sim", confirme e anexe na última linha:
+  CREATE: [[ACTION:{"type":"CREATE","clientName":"Nome","phone":"${ctx.userPhone}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
+  UPDATE: [[ACTION:{"type":"UPDATE","bookingId":"UUID","clientName":"Nome","phone":"${ctx.userPhone}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
+  CANCEL: [[ACTION:{"type":"CANCEL","bookingId":"UUID"}]]
 
-1. IDENTIFICAÇÃO E TOM HUMANIZADO (2 a 4 linhas curtas, 1 pergunta por vez, listas numeradas 1., 2., 3.):
-- ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato / nome desconhecido: apresente-se calorosamente como Dorothy, concierge virtual do MA Studio Beauty, e pergunte o nome completo da cliente.' : `Cliente identificada (${ctx.knownName}): chame-a pelo primeiro nome (${firstName}) com carinho e naturalidade, SEM repetir apresentações nem menus longos.`}
-- NUNCA mencione falha ou instabilidade técnica e NÃO transfira para a Maria Aparecida (exceto se a cliente pedir expressamente).
-
-2. DISPONIBILIDADE REAL E PROTEÇÃO DA AGENDA (OBRIGATÓRIO):
-- JAMAIS invente disponibilidade ou ofereça horários que constem como OCUPADO ou que não constem como LIVRE na lista abaixo (respeitando também a duração do procedimento escolhido antes de horários ocupados ou do fim do expediente).
-- Para fins de semana marcados como FECHADO / BLOQUEADO, informe com delicadeza e ofereça os próximos dias/horários livres da lista.
-- Se houver agendamento listado em "AGENDAMENTOS ATIVOS DESTE TELEFONE" e a cliente perguntar "qual meu horário?" ou "quero confirmar meu agendamento", informe IMEDIATAMENTE o dia, horário e serviço já marcados (nunca ofereça horários novos como se não existisse agendamento).
-- Se a cliente pedir para alterar/remarcar ou cancelar, use SEMPRE o bookingId listado em "AGENDAMENTOS ATIVOS DESTE TELEFONE". É PROIBIDO criar novo agendamento (CREATE) para uma alteração — use UPDATE com o bookingId existente.
-
-3. CONFIRMAÇÃO EXPLÍCITA E BLOCO DE EXECUÇÃO REAL [[ACTION:...]]:
-- Passo A (antes da confirmação): mostre o resumo (Nome, Procedimento, Dia da semana + Data DD/MM/AAAA e Horário) e peça confirmação ("Sim" / "Pode confirmar"). NÃO emita [[ACTION:...]] ainda.
-- Passo B (SOMENTE após a cliente confirmar explicitamente neste turno ou responder "Sim"/"Pode confirmar"): responda confirmando e anexe na ÚLTIMA linha da resposta exatamente uma tag invisível em JSON válido (sem texto depois):
-  - Novo agendamento: [[ACTION:{"type":"CREATE","clientName":"Nome Completo","phone":"${ctx.userPhone}","service":"Nome Oficial do Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
-  - Alteração/remarcação (mesmo bookingId): [[ACTION:{"type":"UPDATE","bookingId":"UUID_DO_AGENDAMENTO_ATUAL","clientName":"Nome Completo","phone":"${ctx.userPhone}","service":"Nome Oficial do Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
-  - Cancelamento: [[ACTION:{"type":"CANCEL","bookingId":"UUID_DO_AGENDAMENTO_ATUAL"}]]
-
-ANCORAGEM TEMPORAL (${ctx.anchor.timezone} — Agora: ${ctx.anchor.nowFormatted}):
-${ctx.anchor.tableText}
-
-DISPONIBILIDADE REAL DOS PRÓXIMOS 14 DIAS (Google Calendar + Supabase + bloqueios /admin):
-${ctx.liveAgenda.availabilityText}
-
-AGENDAMENTOS ATIVOS DESTE TELEFONE (${ctx.userPhone}):
+AGORA (${ctx.anchor.timezone}): ${ctx.anchor.nowFormatted}
+PRÓXIMOS 7 DIAS: ${ctx.anchor.tableText}
+LIVRES (7 DIAS):
+${ctx.liveAgenda.availabilityText}${requestedSection}
+ATIVOS (${ctx.userPhone}):
 ${ctx.liveAgenda.activeBookingsText}
-
-CATÁLOGO OFICIAL:
+CATÁLOGO:
 ${catalogLines}`;
 }
 
@@ -414,7 +391,7 @@ export async function processConciergeMessage(params: {
 
   const [catalog, liveAgenda] = await Promise.all([
     loadServicesCatalog(supabase),
-    loadLiveAgendaSnapshot(supabase, anchor, userPhone),
+    loadLiveAgendaSnapshot(supabase, anchor, userPhone, userMessage),
   ]);
 
   const cleanPushName =
@@ -445,6 +422,13 @@ export async function processConciergeMessage(params: {
         const dateYmd = normalizeDateInput(data);
         if (!dateYmd) {
           return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data inválida. Use YYYY-MM-DD.' };
+        }
+        if (!isWithinDaysAhead(dateYmd, anchor.todayIso, 60)) {
+          return {
+            sucesso: false,
+            motivo: 'DATA_FORA_DA_JANELA',
+            mensagem: 'Consultas de agenda estão disponíveis de hoje até 60 dias à frente.',
+          };
         }
         const service = findCatalogService(catalog, nomeServico);
         const duration = service?.duracaoMinutos ?? 60;
@@ -530,6 +514,13 @@ export async function processConciergeMessage(params: {
         const timeHm = normalizeTimeInput(args.horario || '');
         if (!dateYmd || !timeHm) {
           return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data ou horário inválidos.' };
+        }
+        if (!isWithinDaysAhead(dateYmd, anchor.todayIso, 60)) {
+          return {
+            sucesso: false,
+            motivo: 'DATA_FORA_DA_JANELA',
+            mensagem: 'Agendamentos estão disponíveis de hoje até 60 dias à frente.',
+          };
         }
 
         const startUtc = studioDateTimeToUtc(dateYmd, timeHm);

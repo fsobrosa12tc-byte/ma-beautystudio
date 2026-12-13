@@ -227,7 +227,7 @@ export async function POST(req: NextRequest) {
       const historyList = rawHistory.map(({ role, content }) => ({ role, content }));
       const clientPushName = typeof data.pushName === 'string' ? data.pushName.trim() : undefined;
 
-      // Âncora temporal exata em America/Sao_Paulo (data/hora atual + próximos 21 dias)
+      // Âncora temporal exata em America/Sao_Paulo (data/hora atual + próximos 7 dias compactos)
       const temporalAnchor = buildTemporalAnchor();
 
       // 5. Acionamento da Dorothy (usa variações de 8, 12 e 13 dígitos na consulta de cliente/agendamentos)

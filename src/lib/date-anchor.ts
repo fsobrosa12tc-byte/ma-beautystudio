@@ -5,9 +5,13 @@ export interface TemporalAnchorDay {
   isoDate: string; // YYYY-MM-DD
   brDate: string; // DD/MM/YYYY
   weekday: string; // Ex: Segunda-feira
+  shortWeekday: string; // Ex: Seg
   dayOfWeek: number; // 0 (Dom) .. 6 (Sáb)
+  compactLabel: string; // Ex: "Seg 14/12/2026"
   label: string; // Ex: "Amanhã: Segunda-feira, 07/12/2026 (2026-12-07)"
 }
+
+const SHORT_WEEKDAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'] as const;
 
 export interface TemporalAnchor {
   timezone: string;
@@ -74,8 +78,8 @@ export function describeStudioYmd(dateYmd: string, timeZone = STUDIO_TIMEZONE) {
 }
 
 /**
- * Gera âncora temporal exata em America/Sao_Paulo com data/hora atual e tabela explícita
- * dos próximos 21 dias para injeção no SYSTEM_PROMPT da Dorothy.
+ * Gera âncora temporal exata em America/Sao_Paulo com data/hora atual e tabela
+ * ultra-compacta dos próximos 7 dias para economia de tokens no SYSTEM_PROMPT.
  */
 export function buildTemporalAnchor(now = new Date(), timeZone = STUDIO_TIMEZONE): TemporalAnchor {
   const current = getStudioDateParts(now, timeZone);
@@ -85,9 +89,11 @@ export function buildTemporalAnchor(now = new Date(), timeZone = STUDIO_TIMEZONE
   const baseNoonUtc = new Date(`${current.isoDate}T15:00:00.000Z`);
   const days: TemporalAnchorDay[] = [];
 
-  for (let offset = 0; offset <= 21; offset++) {
+  for (let offset = 0; offset < 7; offset++) {
     const d = new Date(baseNoonUtc.getTime() + offset * 24 * 60 * 60 * 1000);
     const p = getStudioDateParts(d, timeZone);
+    const shortWeekday = SHORT_WEEKDAYS[p.dayOfWeek] ?? 'Dia';
+    const compactLabel = `${shortWeekday} ${p.brDate}`;
     const prefix = offset === 0 ? 'Hoje: ' : offset === 1 ? 'Amanhã: ' : '';
     const label = `${prefix}${p.weekday}, ${p.brDate} (${p.isoDate})`;
     days.push({
@@ -95,7 +101,9 @@ export function buildTemporalAnchor(now = new Date(), timeZone = STUDIO_TIMEZONE
       isoDate: p.isoDate,
       brDate: p.brDate,
       weekday: p.weekday,
+      shortWeekday,
       dayOfWeek: p.dayOfWeek,
+      compactLabel,
       label,
     });
   }
@@ -105,6 +113,6 @@ export function buildTemporalAnchor(now = new Date(), timeZone = STUDIO_TIMEZONE
     nowFormatted,
     todayIso: current.isoDate,
     days,
-    tableText: days.map((d) => `- ${d.label}`).join('\n'),
+    tableText: days.map((d) => d.compactLabel).join(' | '),
   };
 }
