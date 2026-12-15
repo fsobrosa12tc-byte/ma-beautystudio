@@ -1,4 +1,5 @@
 import { google, calendar_v3 } from 'googleapis';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { addMinutes, format, isAfter, isBefore } from 'date-fns';
 import { fromZonedTime, toZonedTime } from 'date-fns-tz';
 import { getSupabaseServerClient } from './supabase';
@@ -58,13 +59,13 @@ export async function listCalendarBusyIntervals(
 
     const intervals: Array<{ start: Date; end: Date }> = [];
     for (const event of res.data.items || []) {
-      if (event.status === 'cancelled') continue;
+      if (event.status === 'cancelled' || event.transparency === 'transparent') continue;
       if (event.start?.dateTime && event.end?.dateTime) {
         intervals.push({
           start: new Date(event.start.dateTime),
           end: new Date(event.end.dateTime),
         });
-      } else if (event.start?.date && event.end?.date && event.transparency !== 'transparent') {
+      } else if (event.start?.date && event.end?.date) {
         intervals.push({
           start: fromZonedTime(`${event.start.date}T00:00:00`, TIMEZONE),
           end: fromZonedTime(`${event.end.date}T00:00:00`, TIMEZONE),
@@ -188,60 +189,116 @@ function isWeekendBlockedForDay(dayOfWeek: number, cfg: StudioScheduleConfig): s
  * 1. Google Calendar (timeMin 00:00 -03:00 até timeMax 23:59 -03:00, singleEvents: true)
  * 2. Supabase `agendamentos` ativos (status !== 'cancelado')
  */
-async function fetchUnifiedBusyIntervals(params: {
-  targetDateStr: string;
+export interface OccupiedInterval {
+  start: Date;
+  end: Date;
+}
+
+function isMissingTableError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  return (
+    error.code === '42P01' ||
+    error.code === 'PGRST205' ||
+    /relation .* does not exist|could not find the table/i.test(error.message || '')
+  );
+}
+
+/**
+ * Consulta opcional de bloqueios manuais no Supabase (tabelas `bloqueios` ou `agenda_bloqueios`, se existirem).
+ */
+async function fetchSupabaseManualBlocks(
+  supabase: SupabaseClient,
+  timeMinIso: string,
+  timeMaxIso: string
+): Promise<OccupiedInterval[]> {
+  for (const table of ['bloqueios', 'agenda_bloqueios'] as const) {
+    const { data, error } = await supabase
+      .from(table)
+      .select('data_hora_inicio, data_hora_fim')
+      .lt('data_hora_inicio', timeMaxIso)
+      .gt('data_hora_fim', timeMinIso);
+
+    if (!error) {
+      return (data || [])
+        .filter((r) => Boolean(r.data_hora_inicio && r.data_hora_fim))
+        .map((r) => ({
+          start: new Date(r.data_hora_inicio as string),
+          end: new Date(r.data_hora_fim as string),
+        }));
+    }
+
+    if (!isMissingTableError(error)) {
+      console.warn(`[AGENDA] Erro ao consultar tabela ${table}:`, error.message);
+      return [];
+    }
+  }
+  return [];
+}
+
+/**
+ * Fonte única de verdade para intervalos ocupados (usada por SYSTEM_PROMPT, consultarDisponibilidade e criar/reagendar):
+ * 1) Supabase `agendamentos` (.neq('status', 'cancelado'))
+ * 2) Supabase `bloqueios` / `agenda_bloqueios` (se existir)
+ * 3) Google Calendar (`singleEvents: true`, `timeMin`/`timeMax` com `-03:00`, ignorando apenas `cancelled` e `transparent`)
+ */
+export async function getOccupiedIntervals(params: {
+  startDateStr: string; // YYYY-MM-DD (America/Sao_Paulo)
+  endDateStr?: string; // YYYY-MM-DD (padrão = startDateStr)
   excludeAgendamentoId?: string;
   excludeEventId?: string | null;
-}): Promise<{ start: Date; end: Date }[]> {
-  const calendarId = process.env.GOOGLE_CALENDAR_ID;
-  if (!calendarId) {
-    throw new Error('ID da Agenda (GOOGLE_CALENDAR_ID) não configurado.');
-  }
+  timeoutMs?: number;
+  supabaseClient?: SupabaseClient;
+}): Promise<OccupiedInterval[]> {
+  const calendarId = process.env.GOOGLE_CALENDAR_ID || 'mabeatystudio@gmail.com';
+  const endDateStr = params.endDateStr || params.startDateStr;
+  const timeMin = `${params.startDateStr}T00:00:00-03:00`;
+  const timeMax = `${endDateStr}T23:59:59-03:00`;
 
   const calendar = getCalendarClient();
-  const supabase = getSupabaseServerClient();
-
-  const day00Iso = fromZonedTime(`${params.targetDateStr}T00:00:00`, TIMEZONE).toISOString();
-  const day2359Iso = fromZonedTime(`${params.targetDateStr}T23:59:59.999`, TIMEZONE).toISOString();
+  const supabase = params.supabaseClient ?? getSupabaseServerClient();
 
   let sbQuery = supabase
     .from('agendamentos')
     .select('id, data_hora_inicio, data_hora_fim, status')
     .neq('status', 'cancelado')
-    .lt('data_hora_inicio', day2359Iso)
-    .gt('data_hora_fim', day00Iso);
+    .lt('data_hora_inicio', timeMax)
+    .gt('data_hora_fim', timeMin);
 
   if (params.excludeAgendamentoId) {
     sbQuery = sbQuery.neq('id', params.excludeAgendamentoId);
   }
 
-  const [eventsResponse, sbResult] = await Promise.all([
-    calendar.events.list({
-      calendarId,
-      timeMin: day00Iso,
-      timeMax: day2359Iso,
-      singleEvents: true,
-      orderBy: 'startTime',
-    }),
+  const [eventsResponse, sbResult, manualBlocks] = await Promise.all([
+    calendar.events.list(
+      {
+        calendarId,
+        timeMin,
+        timeMax,
+        singleEvents: true,
+        orderBy: 'startTime',
+      },
+      { timeout: params.timeoutMs ?? 8000 }
+    ),
     sbQuery,
+    fetchSupabaseManualBlocks(supabase, timeMin, timeMax),
   ]);
 
   if (sbResult.error) {
     throw new Error(`Erro ao consultar agendamentos no Supabase: ${sbResult.error.message}`);
   }
 
-  const busyIntervals: { start: Date; end: Date }[] = [];
+  const busyIntervals: OccupiedInterval[] = [...manualBlocks];
 
   for (const event of eventsResponse.data.items || []) {
     if (params.excludeEventId && event.id === params.excludeEventId) continue;
-    if (event.status === 'cancelled') continue;
+    if (event.status === 'cancelled' || event.transparency === 'transparent') continue;
 
     if (event.start?.dateTime && event.end?.dateTime) {
       busyIntervals.push({
         start: new Date(event.start.dateTime),
         end: new Date(event.end.dateTime),
       });
-    } else if (event.start?.date && event.end?.date && event.transparency !== 'transparent') {
+    } else if (event.start?.date && event.end?.date) {
       busyIntervals.push({
         start: fromZonedTime(`${event.start.date}T00:00:00`, TIMEZONE),
         end: fromZonedTime(`${event.end.date}T00:00:00`, TIMEZONE),
@@ -300,8 +357,8 @@ export async function getAvailableSlots(
       };
     }
 
-    const busyIntervals = await fetchUnifiedBusyIntervals({
-      targetDateStr,
+    const busyIntervals = await getOccupiedIntervals({
+      startDateStr: targetDateStr,
       excludeAgendamentoId: options?.excludeAgendamentoId,
       excludeEventId: options?.excludeEventId,
     });
@@ -472,8 +529,8 @@ async function validateSlotBeforeWrite(params: {
   const slotFree = avail.slots.some((s) => new Date(s.start).getTime() === params.startDateTime.getTime());
   if (!slotFree) {
     // Tenta também checar se o intervalo específico colide com alguma janela fora da grade de 30m
-    const busyIntervals = await fetchUnifiedBusyIntervals({
-      targetDateStr: startParts.isoDate,
+    const busyIntervals = await getOccupiedIntervals({
+      startDateStr: startParts.isoDate,
       excludeAgendamentoId: params.excludeAgendamentoId,
       excludeEventId: params.excludeEventId,
     });

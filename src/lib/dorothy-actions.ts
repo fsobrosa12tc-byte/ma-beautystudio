@@ -6,9 +6,10 @@ import { describeStudioYmd, getStudioDateParts, type TemporalAnchor } from './da
 import {
   cancelAppointmentEvent,
   createAppointmentEvent,
-  listCalendarBusyIntervals,
+  getOccupiedIntervals,
   rescheduleAppointmentEvent,
   updateAppointmentEvent,
+  type OccupiedInterval,
 } from './google-calendar';
 import { getStudioScheduleConfig } from './studio-config';
 
@@ -338,7 +339,8 @@ function computeDayFreeTimes(params: {
   endH: number;
   endM: number;
   stepMinutes: number;
-  busyIntervals: Array<{ start: Date; end: Date }>;
+  durationMinutes: number;
+  busyIntervals: OccupiedInterval[];
 }): string[] {
   const workStartUtc = fromZonedTime(
     `${params.isoDate}T${String(params.startH).padStart(2, '0')}:${String(params.startM).padStart(2, '0')}:00`,
@@ -352,7 +354,7 @@ function computeDayFreeTimes(params: {
   const freeTimes: string[] = [];
   let cursorUtc = new Date(workStartUtc);
   while (true) {
-    const candidateEndUtc = addMinutes(cursorUtc, 60);
+    const candidateEndUtc = addMinutes(cursorUtc, params.durationMinutes);
     if (isAfter(candidateEndUtc, workEndUtc)) break;
     if (!isBefore(cursorUtc, params.nowDate)) {
       const hasConflict = params.busyIntervals.some(
@@ -368,57 +370,47 @@ function computeDayFreeTimes(params: {
 }
 
 /**
- * Consulta em tempo real com máxima velocidade (chamadas em paralelo + cálculo em memória):
+ * Consulta em tempo real unificada:
  * 1) Cliente + agendamentos confirmados pelos últimos 8 dígitos (logando [DOROTHY DB CHECK])
- * 2) Horários livres nos próximos 7 dias (compacto) + data específica mencionada pela cliente (até +60 dias)
+ * 2) Horários livres via getOccupiedIntervals (agendamentos != cancelado + bloqueios + Google Calendar)
+ *    respeitando duração real do serviço e expediente (/admin, padrão 08:30–19:00)
  */
 export async function loadLiveAgendaSnapshot(
   supabase: SupabaseClient,
   anchor: TemporalAnchor,
   userPhone: string,
-  userMessage?: string
+  userMessage?: string,
+  serviceDurationMinutes: number = 60
 ): Promise<LiveAgendaSnapshot> {
   const variants = getPhoneSearchVariants(userPhone);
   const next7Days = anchor.days.slice(0, 7);
   const nowDate = new Date();
   const nowIso = nowDate.toISOString();
-  const rangeStartIso = fromZonedTime(`${next7Days[0].isoDate}T00:00:00`, TIMEZONE).toISOString();
-  const rangeEndIso = fromZonedTime(`${next7Days[next7Days.length - 1].isoDate}T23:59:59.999`, TIMEZONE).toISOString();
 
   const requestedYmd = userMessage ? extractRequestedDateYmd(userMessage, anchor) : null;
   const needsExtraDateQuery = Boolean(requestedYmd && !next7Days.some((d) => d.isoDate === requestedYmd));
-  const reqStartIso = requestedYmd ? fromZonedTime(`${requestedYmd}T00:00:00`, TIMEZONE).toISOString() : '';
-  const reqEndIso = requestedYmd ? fromZonedTime(`${requestedYmd}T23:59:59.999`, TIMEZONE).toISOString() : '';
 
-  const [clientesRes, busyRowsRes, studioConfig, calendarBusyIntervals, reqBusyRowsRes, reqCalendarBusy] =
-    await Promise.all([
-      variants.last8.length >= 8
-        ? supabase
-            .from('clientes')
-            .select('id, nome, telefone')
-            .or(variants.orFilter)
-            .order('created_at', { ascending: true })
-        : Promise.resolve({ data: null, error: null }),
-      supabase
-        .from('agendamentos')
-        .select('data_hora_inicio, data_hora_fim')
-        .eq('status', 'confirmado')
-        .lt('data_hora_inicio', rangeEndIso)
-        .gt('data_hora_fim', rangeStartIso)
-        .order('data_hora_inicio', { ascending: true }),
-      getStudioScheduleConfig(supabase),
-      listCalendarBusyIntervals(rangeStartIso, rangeEndIso, 3000),
-      needsExtraDateQuery
-        ? supabase
-            .from('agendamentos')
-            .select('data_hora_inicio, data_hora_fim')
-            .eq('status', 'confirmado')
-            .lt('data_hora_inicio', reqEndIso)
-            .gt('data_hora_fim', reqStartIso)
-            .order('data_hora_inicio', { ascending: true })
-        : Promise.resolve({ data: null, error: null }),
-      needsExtraDateQuery ? listCalendarBusyIntervals(reqStartIso, reqEndIso, 3000) : Promise.resolve([]),
-    ]);
+  const [clientesRes, studioConfig, allBusyIntervals, reqBusyIntervals] = await Promise.all([
+    variants.last8.length >= 8
+      ? supabase
+          .from('clientes')
+          .select('id, nome, telefone')
+          .or(variants.orFilter)
+          .order('created_at', { ascending: true })
+      : Promise.resolve({ data: null, error: null }),
+    getStudioScheduleConfig(supabase),
+    getOccupiedIntervals({
+      startDateStr: next7Days[0].isoDate,
+      endDateStr: next7Days[next7Days.length - 1].isoDate,
+      supabaseClient: supabase,
+    }),
+    needsExtraDateQuery && requestedYmd
+      ? getOccupiedIntervals({
+          startDateStr: requestedYmd,
+          supabaseClient: supabase,
+        })
+      : Promise.resolve([] as OccupiedInterval[]),
+  ]);
 
   const clientesMatch = (clientesRes.data || []) as Array<{ id: string; nome: string | null; telefone: string }>;
   const clienteIds = clientesMatch.map((c) => c.id);
@@ -468,19 +460,14 @@ export async function loadLiveAgendaSnapshot(
     clienteIds,
     agendamentosEncontrados: activeBookings.length,
     requestedYmd,
+    occupiedIntervalsCount: allBusyIntervals.length,
+    serviceDurationMinutes,
   });
-
-  const allBusyIntervals: Array<{ start: Date; end: Date }> = [...calendarBusyIntervals];
-  for (const row of busyRowsRes.data || []) {
-    allBusyIntervals.push({
-      start: new Date(row.data_hora_inicio as string),
-      end: new Date(row.data_hora_fim as string),
-    });
-  }
 
   const [startH = 8, startM = 30] = studioConfig.horarioInicio.split(':').map(Number);
   const [endH = 19, endM = 0] = studioConfig.horarioFim.split(':').map(Number);
   const stepMinutes = studioConfig.intervaloMinutos || 30;
+  const durationMinutes = Math.max(30, serviceDurationMinutes || 60);
 
   const availabilityLines = next7Days.map((day) => {
     if (day.dayOfWeek === 6 && !studioConfig.liberarSabado) return `${day.compactLabel}: FECHADO`;
@@ -494,6 +481,7 @@ export async function loadLiveAgendaSnapshot(
       endH,
       endM,
       stepMinutes,
+      durationMinutes,
       busyIntervals: allBusyIntervals,
     });
 
@@ -510,15 +498,7 @@ export async function loadLiveAgendaSnapshot(
     } else if (desc.dayOfWeek === 0 && !studioConfig.liberarDomingo) {
       requestedDateLine = `DATA SOLICITADA: ${desc.diaSemana}, ${desc.brDate} | FECHADO (Domingo fechado)`;
     } else {
-      const targetBusyIntervals: Array<{ start: Date; end: Date }> = needsExtraDateQuery
-        ? [
-            ...reqCalendarBusy,
-            ...(reqBusyRowsRes.data || []).map((row) => ({
-              start: new Date(row.data_hora_inicio as string),
-              end: new Date(row.data_hora_fim as string),
-            })),
-          ]
-        : allBusyIntervals;
+      const targetBusyIntervals = needsExtraDateQuery ? reqBusyIntervals : allBusyIntervals;
 
       const reqFreeTimes = computeDayFreeTimes({
         isoDate: requestedYmd,
@@ -528,6 +508,7 @@ export async function loadLiveAgendaSnapshot(
         endH,
         endM,
         stepMinutes,
+        durationMinutes,
         busyIntervals: targetBusyIntervals,
       });
 

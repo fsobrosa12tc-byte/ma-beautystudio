@@ -389,10 +389,30 @@ export async function processConciergeMessage(params: {
 
   const supabase = getSupabaseServerClient();
 
-  const [catalog, liveAgenda] = await Promise.all([
-    loadServicesCatalog(supabase),
-    loadLiveAgendaSnapshot(supabase, anchor, userPhone, userMessage),
-  ]);
+  const catalog = await loadServicesCatalog(supabase);
+  const recentTexts = [
+    userMessage,
+    ...conversationHistory
+      .slice(-4)
+      .reverse()
+      .map((m) => m.content),
+  ];
+  let detectedDuration = 60;
+  for (const txt of recentTexts) {
+    const matched = findCatalogService(catalog, txt);
+    if (matched) {
+      detectedDuration = matched.duracaoMinutos;
+      break;
+    }
+  }
+
+  const liveAgenda = await loadLiveAgendaSnapshot(
+    supabase,
+    anchor,
+    userPhone,
+    userMessage,
+    detectedDuration
+  );
 
   const cleanPushName =
     userName && /[a-zA-ZÀ-ÿ]{2,}/.test(userName) ? userName.replace(/[^\p{L}\p{N}\s'-]/gu, '').trim() : '';
