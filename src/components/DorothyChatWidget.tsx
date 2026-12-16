@@ -2,7 +2,8 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { usePathname } from 'next/navigation';
-import { MessageCircleHeart, Send, Sparkles, Trash2, X } from 'lucide-react';
+import { ExternalLink, MessageCircleHeart, Send, Sparkles, Trash2, X } from 'lucide-react';
+import { STUDIO_CONFIG } from '@/lib/constants';
 
 interface ChatMessage {
   id: string;
@@ -14,9 +15,11 @@ interface StoredChatState {
   messages: ChatMessage[];
   clientPhone: string | null;
   clientName: string | null;
+  updatedAt: number;
 }
 
 const STORAGE_KEY = 'ma_studio_dorothy_chat_v1';
+const INACTIVITY_TTL_MS = 2 * 60 * 60 * 1000; // 2 horas de inatividade
 
 const WELCOME_MESSAGE: ChatMessage = {
   id: 'welcome',
@@ -27,14 +30,14 @@ const WELCOME_MESSAGE: ChatMessage = {
 
 const QUICK_SUGGESTIONS = [
   'Quero agendar um horário',
-  'Ver valores e serviços',
+  'Ver serviços e valores',
   'Consultar ou remarcar meu horário',
 ];
 
 export function openDorothyChat(initialMessage?: string) {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(
-    new CustomEvent('dorothy:open', {
+    new CustomEvent('open-dorothy-chat', {
       detail: { initialMessage },
     })
   );
@@ -60,11 +63,17 @@ export const DorothyChatWidget: React.FC = () => {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<StoredChatState>;
-        if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
-          setMessages(parsed.messages);
+        const isExpired =
+          typeof parsed.updatedAt !== 'number' || Date.now() - parsed.updatedAt > INACTIVITY_TTL_MS;
+        if (isExpired) {
+          localStorage.removeItem(STORAGE_KEY);
+        } else {
+          if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+            setMessages(parsed.messages);
+          }
+          if (typeof parsed.clientPhone === 'string') setClientPhone(parsed.clientPhone);
+          if (typeof parsed.clientName === 'string') setClientName(parsed.clientName);
         }
-        if (typeof parsed.clientPhone === 'string') setClientPhone(parsed.clientPhone);
-        if (typeof parsed.clientName === 'string') setClientName(parsed.clientName);
       }
     } catch {
       // Ignora erro de localStorage
@@ -80,6 +89,7 @@ export const DorothyChatWidget: React.FC = () => {
         messages: messages.slice(-30),
         clientPhone,
         clientName,
+        updatedAt: Date.now(),
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -177,8 +187,12 @@ export const DorothyChatWidget: React.FC = () => {
         void sendMessage(initial);
       }
     };
+    window.addEventListener('open-dorothy-chat', handleOpenEvent);
     window.addEventListener('dorothy:open', handleOpenEvent);
-    return () => window.removeEventListener('dorothy:open', handleOpenEvent);
+    return () => {
+      window.removeEventListener('open-dorothy-chat', handleOpenEvent);
+      window.removeEventListener('dorothy:open', handleOpenEvent);
+    };
   }, [sendMessage]);
 
   if (isAdmin) return null;
@@ -245,11 +259,19 @@ export const DorothyChatWidget: React.FC = () => {
               </div>
               <div className="min-w-0">
                 <h2 className="text-sm font-semibold text-[#FAF7F5] truncate">
-                  Dorothy • MA Studio Beauty
+                  Dorothy • Concierge Online
                 </h2>
-                <p className="text-[11px] text-emerald-400 truncate">
-                  Concierge Online • Agendamento Imediato
-                </p>
+                <a
+                  href={`https://wa.me/${STUDIO_CONFIG.whatsappNumber}?text=${encodeURIComponent(
+                    'Olá, Maria Aparecida! Gostaria de agendar um horário no MA Studio Beauty.'
+                  )}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] text-[#D4AF37]/85 hover:text-[#D4AF37] transition"
+                >
+                  <span>Abrir no WhatsApp</span>
+                  <ExternalLink className="w-2.5 h-2.5" />
+                </a>
               </div>
             </div>
 
@@ -259,9 +281,10 @@ export const DorothyChatWidget: React.FC = () => {
                 onClick={handleClear}
                 title="Limpar conversa"
                 aria-label="Limpar conversa"
-                className="p-2 rounded-lg text-[#D5D0CC]/70 hover:text-[#D4AF37] hover:bg-white/5 transition"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] text-[#D5D0CC]/75 hover:text-[#D4AF37] hover:bg-white/5 transition"
               >
-                <Trash2 className="w-4 h-4" />
+                <Trash2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Limpar conversa</span>
               </button>
               <button
                 type="button"

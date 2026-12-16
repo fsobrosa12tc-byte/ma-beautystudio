@@ -263,15 +263,14 @@ export const HeroScrollCanvas: React.FC = () => {
             </p>
 
             <div className="flex w-full flex-col items-center gap-4 sm:w-auto sm:flex-row">
-              <a
-                href={whatsappLink}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                type="button"
+                onClick={() => openDorothyChat()}
                 className="inline-flex min-h-[52px] w-full items-center justify-center gap-3 rounded-full bg-gradient-to-r from-[#D4AF37] via-[#E5C768] to-[#C08478] px-8 py-4 text-sm font-semibold uppercase tracking-wider text-[#141213] shadow-luxury transition-all hover:scale-[1.02] hover:shadow-luxury-hover active:scale-[0.98] sm:w-auto"
               >
                 <Calendar className="h-4 w-4 text-[#141213]" />
-                <span>Agendar Horário no WhatsApp</span>
-              </a>
+                <span>Agendar Horário</span>
+              </button>
 
               <a
                 href="#procedimentos"
