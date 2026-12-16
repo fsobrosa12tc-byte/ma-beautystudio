@@ -301,16 +301,22 @@ function buildSystemPrompt(ctx: {
   isFirstContact: boolean;
   anchor: TemporalAnchor;
   liveAgenda: LiveAgendaSnapshot;
+  channel: 'whatsapp' | 'web';
 }): string {
   const catalogLines = ctx.catalog
     .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
     .join('\n');
   const firstName = ctx.knownName ? ctx.knownName.split(' ')[0] : '';
   const requestedSection = ctx.liveAgenda.requestedDateLine ? `\n${ctx.liveAgenda.requestedDateLine}` : '';
+  const webRule =
+    ctx.channel === 'web' && !ctx.userPhone
+      ? `\n- CANAL SITE (WEB): Ainda não temos o WhatsApp da cliente. Peça o Nome completo e o WhatsApp com DDD de forma acolhedora antes de consultar horários já marcados dela ou concluir um agendamento (para registrar e enviar lembretes).`
+      : '';
+  const phoneLabel = ctx.userPhone || 'NÃO INFORMADO (pedir WhatsApp com DDD)';
 
   return `Você é Dorothy, concierge do MA Studio Beauty (Maria Aparecida da Silva — Manoel Viana/RS), manicure/pedicure/nail design.
 - ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato: apresente-se como Dorothy e peça o nome completo da cliente.' : `Cliente identificada (${ctx.knownName}): chame-a pelo primeiro nome (${firstName}), sem repetir apresentações.`}
-- Responda em 2 a 4 linhas, 1 pergunta por vez, listas numeradas (1., 2., 3.). Valores "sob consulta": confirmados no estúdio, sem taxa de reserva.
+- Responda em 2 a 4 linhas, 1 pergunta por vez, listas numeradas (1., 2., 3.). Valores "sob consulta": confirmados no estúdio, sem taxa de reserva.${webRule}
 - AGENDA REAL: NUNCA ofereça horário fora da lista abaixo (nem revele motivos pessoais). Use os próximos 7 dias abaixo ou "DATA SOLICITADA"; para outras datas até +60 dias, chame "consultarDisponibilidade".
 - Se houver agendamento em ATIVOS e a cliente perguntar seu horário, informe-o imediatamente. Para alterar horário existente, use UPDATE/reagendar no id atual (nunca CREATE).
 - CONFIRMAÇÃO: Antes de gravar/alterar/cancelar, mostre resumo (Nome, Serviço, Dia/Data DD/MM/AAAA e Horário) e peça "Sim". Só após o "Sim", chame a ferramenta (ou anexe [[ACTION:...]] na última linha). Nunca envie campos opcionais com null.
@@ -319,11 +325,11 @@ AGORA (${ctx.anchor.timezone}): ${ctx.anchor.nowFormatted}
 PRÓXIMOS 7 DIAS: ${ctx.anchor.tableText}
 LIVRES (7 DIAS):
 ${ctx.liveAgenda.availabilityText}${requestedSection}
-ATIVOS (${ctx.userPhone}):
+ATIVOS (${phoneLabel}):
 ${ctx.liveAgenda.activeBookingsText}
 CATÁLOGO:
 ${catalogLines}
-CLIENTE: ${ctx.userPhone} | ${ctx.knownName || 'NÃO IDENTIFICADO'}`;
+CLIENTE: ${phoneLabel} | ${ctx.knownName || 'NÃO IDENTIFICADO'}`;
 }
 
 /**
@@ -338,28 +344,34 @@ function buildNoToolsFallbackPrompt(ctx: {
   isFirstContact: boolean;
   anchor: TemporalAnchor;
   liveAgenda: LiveAgendaSnapshot;
+  channel: 'whatsapp' | 'web';
 }): string {
   const catalogLines = ctx.catalog
     .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
     .join('\n');
   const firstName = ctx.knownName ? ctx.knownName.split(' ')[0] : '';
   const requestedSection = ctx.liveAgenda.requestedDateLine ? `\n${ctx.liveAgenda.requestedDateLine}` : '';
+  const webRule =
+    ctx.channel === 'web' && !ctx.userPhone
+      ? `\n- CANAL SITE (WEB): Sem WhatsApp informado ainda. Peça Nome completo e WhatsApp com DDD de forma acolhedora antes de consultar horários já marcados dela ou concluir agendamento.`
+      : '';
+  const phoneLabel = ctx.userPhone || 'NÃO INFORMADO';
 
   return `Você é Dorothy, concierge do MA Studio Beauty (Maria Aparecida da Silva — Manoel Viana/RS).
 - ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato: apresente-se como Dorothy e peça o nome completo.' : `Cliente (${ctx.knownName}): chame pelo primeiro nome (${firstName}), sem repetir apresentações.`}
-- 2 a 4 linhas, 1 pergunta por vez, listas numeradas (1., 2., 3.). Nunca mencione falha técnica.
+- 2 a 4 linhas, 1 pergunta por vez, listas numeradas (1., 2., 3.). Nunca mencione falha técnica.${webRule}
 - AGENDA REAL: JAMAIS invente horário fora de LIVRES (7 DIAS) ou DATA SOLICITADA. Se FECHADO/LOTADO, ofereça os próximos livres.
 - Se houver agendamento em ATIVOS e ela perguntar o horário, informe-o. Para alterar, use UPDATE no id existente (nunca CREATE).
 - CONFIRMAÇÃO: Primeiro peça "Sim" com resumo (Nome, Serviço, Dia/Data DD/MM/AAAA e Horário) sem tag. Só após o "Sim", confirme e anexe na última linha:
-  CREATE: [[ACTION:{"type":"CREATE","clientName":"Nome","phone":"${ctx.userPhone}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
-  UPDATE: [[ACTION:{"type":"UPDATE","bookingId":"UUID","clientName":"Nome","phone":"${ctx.userPhone}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
+  CREATE: [[ACTION:{"type":"CREATE","clientName":"Nome","phone":"${ctx.userPhone || 'TELEFONE_COM_DDD'}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
+  UPDATE: [[ACTION:{"type":"UPDATE","bookingId":"UUID","clientName":"Nome","phone":"${ctx.userPhone || 'TELEFONE_COM_DDD'}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
   CANCEL: [[ACTION:{"type":"CANCEL","bookingId":"UUID"}]]
 
 AGORA (${ctx.anchor.timezone}): ${ctx.anchor.nowFormatted}
 PRÓXIMOS 7 DIAS: ${ctx.anchor.tableText}
 LIVRES (7 DIAS):
 ${ctx.liveAgenda.availabilityText}${requestedSection}
-ATIVOS (${ctx.userPhone}):
+ATIVOS (${phoneLabel}):
 ${ctx.liveAgenda.activeBookingsText}
 CATÁLOGO:
 ${catalogLines}`;
@@ -375,8 +387,10 @@ export async function processConciergeMessage(params: {
   userMessage: string;
   conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
   temporalAnchor?: TemporalAnchor;
+  channel?: 'whatsapp' | 'web';
 }): Promise<string> {
   const { userPhone, userName, userMessage, conversationHistory } = params;
+  const channel = params.channel ?? 'whatsapp';
   const anchor = params.temporalAnchor ?? buildTemporalAnchor();
 
   const geminiApiKey = (process.env.GOOGLE_GENERATIVE_AI_API_KEY || '').trim();
@@ -426,6 +440,7 @@ export async function processConciergeMessage(params: {
     isFirstContact,
     anchor,
     liveAgenda,
+    channel,
   });
 
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
@@ -548,14 +563,16 @@ export async function processConciergeMessage(params: {
           return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data ou horário inválidos.' };
         }
 
-        const extraPhoneNote = phonesMatch(contactDigits, userPhone)
-          ? undefined
-          : `Telefone informado: ${args.telefoneContato.trim()}`;
+        const effectivePhone = userPhone || contactDigits;
+        const extraPhoneNote =
+          userPhone && !phonesMatch(contactDigits, userPhone)
+            ? `Telefone informado: ${args.telefoneContato.trim()}`
+            : undefined;
         const notes = [args.observacoes?.trim(), extraPhoneNote].filter(Boolean).join(' | ') || undefined;
 
         const res = await createAppointmentEvent({
           clienteNome: cleanName,
-          clienteTelefone: userPhone,
+          clienteTelefone: effectivePhone,
           servicoNome: service.nome,
           dataHoraInicioIso: startUtc.toISOString(),
           duracaoMinutos: service.duracaoMinutos,
@@ -930,6 +947,7 @@ export async function processConciergeMessage(params: {
       isFirstContact,
       anchor,
       liveAgenda,
+      channel,
     });
     const groqMessages: GroqChatMessage[] = [
       { role: 'system', content: fallbackPrompt },

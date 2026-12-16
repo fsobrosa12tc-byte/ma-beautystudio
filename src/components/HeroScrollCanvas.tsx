@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import Image from 'next/image';
 import { Sparkles, Calendar, ChevronDown, Award, MapPin } from 'lucide-react';
 import { STUDIO_CONFIG } from '@/lib/constants';
+import { openDorothyChat } from './DorothyChatWidget';
 
 /**
  * ============================================================================
@@ -310,15 +311,14 @@ export const HeroScrollCanvas: React.FC = () => {
             <p className="mb-5 max-w-md font-serif text-3xl font-light leading-tight text-pearl sm:text-4xl">
               Perfeição em <span className="text-gold-gradient font-normal italic">cada detalhe</span>
             </p>
-            <a
-              href={whatsappLink}
-              target="_blank"
-              rel="noopener noreferrer"
+            <button
+              type="button"
+              onClick={() => openDorothyChat()}
               className="inline-flex min-h-[52px] items-center justify-center gap-3 rounded-full bg-gradient-to-r from-[#D4AF37] via-[#E5C768] to-[#C08478] px-8 py-4 text-sm font-semibold uppercase tracking-wider text-[#141213] shadow-luxury transition-all hover:scale-[1.02] active:scale-[0.98]"
             >
               <Calendar className="h-4 w-4" />
               <span>Quero agendar meu horário</span>
-            </a>
+            </button>
           </div>
         )}
       </div>

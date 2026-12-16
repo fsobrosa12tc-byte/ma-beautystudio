@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/supabase';
 import { sendWhatsAppMessage, fetchAudioBase64 } from '@/lib/evolution';
 import { transcribeAudioWithWhisper } from '@/lib/whisper';
-import { processConciergeMessage } from '@/lib/concierge-agent';
+import { processConciergeMessage } from '@/lib/dorothy-engine';
 import { verifyEvolutionWebhook } from '@/lib/request-auth';
 import { claimMessageIdInSession, withDorothySessionLock } from '@/lib/dorothy-queue';
 import { getPhoneSearchVariants } from '@/lib/dorothy-actions';

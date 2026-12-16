@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import { Cormorant_Garamond, Plus_Jakarta_Sans } from 'next/font/google';
 import './globals.css';
 import { STUDIO_CONFIG } from '@/lib/constants';
+import { DorothyChatWidget } from '@/components/DorothyChatWidget';
 
 const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || 'https://mastudiobeauty.com.br';
 
@@ -184,6 +185,7 @@ export default function RootLayout({
       </head>
       <body className="min-h-screen bg-[#141213] text-[#FAF7F5] selection:bg-[#D4AF37] selection:text-[#141213]">
         {children}
+        <DorothyChatWidget />
       </body>
     </html>
   );
