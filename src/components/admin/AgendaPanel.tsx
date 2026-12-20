@@ -138,6 +138,7 @@ export const AgendaPanel: React.FC = () => {
   const [savingConfig, setSavingConfig] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+  const [calendarOffline, setCalendarOffline] = useState(false);
   const [editing, setEditing] = useState<{
     id: string;
     nome: string;
@@ -201,6 +202,7 @@ export const AgendaPanel: React.FC = () => {
       if (!res.ok) throw new Error(json.error || 'Falha ao carregar a agenda');
       setItems(json.agendamentos || []);
       setBlocks(json.bloqueios || []);
+      setCalendarOffline(json.googleAgendaDisponivel === false);
       if (json.config) setConfig(json.config);
       if (json.servicos) setServicos(json.servicos);
       setLastUpdated(
@@ -504,6 +506,13 @@ export const AgendaPanel: React.FC = () => {
           <span>Atualizar</span>
         </button>
       </div>
+
+      {calendarOffline && (
+        <p role="alert" className="rounded-xl px-4 py-2.5 text-xs border bg-amber-500/10 border-amber-400/35 text-amber-200">
+          O Google Agenda não respondeu: os compromissos criados direto nele não aparecem abaixo. Toque em Atualizar em
+          alguns instantes.
+        </p>
+      )}
 
       {/* Toast global discreto */}
       {toast && !selectedDay && (

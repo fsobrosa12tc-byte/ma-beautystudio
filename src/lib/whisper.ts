@@ -1,3 +1,5 @@
+import { logError } from './log-safe';
+
 const GROQ_TRANSCRIPTION_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 const GEMINI_AUDIO_MODELS = ['gemini-3.8-flash', 'gemini-2.5-flash'] as const;
 
@@ -20,19 +22,18 @@ async function transcribeWithGroqWhisper(audioBuffer: Buffer, filename: string):
         Authorization: `Bearer ${groqApiKey}`,
       },
       body: formData,
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
-      console.error('[DOROTHY AUDIO GROQ ERROR]', `HTTP ${res.status}: ${errBody}`);
+      console.error('[DOROTHY AUDIO GROQ ERROR]', `HTTP ${res.status}`);
       return '';
     }
 
     const json = (await res.json()) as { text?: string };
     return (json?.text || '').trim();
   } catch (error) {
-    console.error('[DOROTHY AUDIO GROQ ERROR]', error);
+    logError('[DOROTHY AUDIO GROQ ERROR]', error);
     return '';
   }
 }
@@ -46,10 +47,10 @@ async function transcribeWithGemini(audioBuffer: Buffer): Promise<string> {
   for (const modelId of GEMINI_AUDIO_MODELS) {
     try {
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiApiKey },
           body: JSON.stringify({
             contents: [
               {
@@ -70,13 +71,12 @@ async function transcribeWithGemini(audioBuffer: Buffer): Promise<string> {
               temperature: 0,
             },
           }),
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(10_000),
         }
       );
 
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        console.error('[DOROTHY AUDIO GEMINI ERROR]', `${modelId} HTTP ${res.status}: ${errBody}`);
+        console.error('[DOROTHY AUDIO GEMINI ERROR]', `${modelId} HTTP ${res.status}`);
         continue;
       }
 
@@ -95,7 +95,7 @@ async function transcribeWithGemini(audioBuffer: Buffer): Promise<string> {
 
       if (text) return text;
     } catch (error) {
-      console.error('[DOROTHY AUDIO GEMINI ERROR]', modelId, error);
+      logError(`[DOROTHY AUDIO GEMINI ERROR] ${modelId}`, error);
     }
   }
 

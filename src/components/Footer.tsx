@@ -1,9 +1,10 @@
 import React from 'react';
 import Link from 'next/link';
-import { Heart, Sparkles, MapPin, Instagram, Lock, ShieldCheck } from 'lucide-react';
+import { MapPin, Instagram, Lock, ShieldCheck } from 'lucide-react';
 import { STUDIO_CONFIG } from '@/lib/constants';
+import { describeOpeningDays, type StudioScheduleConfig } from '@/lib/studio-config';
 
-export const Footer: React.FC = () => {
+export const Footer: React.FC<{ schedule: StudioScheduleConfig }> = ({ schedule }) => {
   return (
     <footer className="bg-[#0f0e0e] text-[#FAF7F5] border-t border-[#D4AF37]/20 pt-16 pb-12">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -96,12 +97,17 @@ export const Footer: React.FC = () => {
               Horário de Atendimento
             </h4>
             <p className="text-xs text-[#D5D0CC] leading-relaxed mb-4">
-              Segunda a Sábado: 08:00 às 19:00<br />
+              {describeOpeningDays(schedule)}: {schedule.horarioInicio} às {schedule.horarioFim}
+              <br />
               Atendimento exclusivo com agendamento prévio.
             </p>
             <div className="p-3.5 rounded-xl bg-[#141213] border border-[#272425]">
               <span className="text-[11px] text-[#FAF7F5]/80 block leading-tight">
-                🔒 Seus dados e agendamentos são protegidos sob as diretrizes de segurança e privacidade da LGPD.
+                🔒 Seus dados são usados apenas para o seu atendimento. Leia a{' '}
+                <Link href="/privacidade" className="underline hover:text-gold">
+                  Política de Privacidade
+                </Link>
+                .
               </span>
             </div>
           </div>

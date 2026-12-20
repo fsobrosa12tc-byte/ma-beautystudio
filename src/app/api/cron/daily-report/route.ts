@@ -1,10 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyCronRequest } from '@/lib/request-auth';
 import { getSupabaseServerClient } from '@/lib/supabase';
-import { sendWhatsAppMessage } from '@/lib/evolution';
+import { sendTodayReminders } from '@/lib/daily-routines';
+import { isWhatsAppConnected, sendWhatsAppMessage } from '@/lib/evolution';
+import { logError } from '@/lib/log-safe';
 import { STUDIO_CONFIG } from '@/lib/constants';
 import { getStudioDateParts } from '@/lib/date-anchor';
 import { listCalendarDayEvents } from '@/lib/google-calendar';
+
+export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 
@@ -45,7 +50,22 @@ export async function GET(req: NextRequest) {
     const denied = verifyCronRequest(req);
     if (denied) return denied;
 
+    const ownerPhone = process.env.OWNER_WHATSAPP_NUMBER || process.env.OWNER_PHONE_NUMBER;
+    if (!ownerPhone) {
+      console.error('[CRON] OWNER_WHATSAPP_NUMBER / OWNER_PHONE_NUMBER não configurado.');
+      return NextResponse.json({ success: false, error: 'Número da proprietária não configurado' }, { status: 500 });
+    }
+    if (!(await isWhatsAppConnected())) {
+      console.error('[CRON] WhatsApp desconectado: relatório e lembretes da manhã não enviados.');
+      return NextResponse.json({ success: false, error: 'WhatsApp desconectado' }, { status: 503 });
+    }
+
     const supabase = getSupabaseServerClient();
+    // Na rotina das 10:00 os atendimentos da manhã já teriam começado: o lembrete deles sai agora.
+    const lembretesManha = await sendTodayReminders(supabase, { onlyMorning: true }).catch((error: unknown) => {
+      logError('[CRON] Falha nos lembretes da manhã:', error);
+      return null;
+    });
     const todayParts = getStudioDateParts(new Date(), TIMEZONE);
     const todayIso = todayParts.isoDate; // YYYY-MM-DD em America/Sao_Paulo
     const dataFormatada = todayParts.brDate; // DD/MM/YYYY
@@ -75,15 +95,11 @@ export async function GET(req: NextRequest) {
     ]);
 
     if (agRes.error) {
-      console.error('Erro ao buscar agendamentos do dia:', agRes.error);
-      return NextResponse.json({ error: agRes.error.message }, { status: 500 });
+      logError('[CRON] Erro ao buscar agendamentos do dia:', agRes.error);
+      return NextResponse.json({ success: false, error: 'Falha ao buscar agendamentos' }, { status: 500 });
     }
 
     const agendamentos = agRes.data || [];
-    const ownerPhone = process.env.OWNER_WHATSAPP_NUMBER || process.env.OWNER_PHONE_NUMBER;
-    if (!ownerPhone) {
-      return NextResponse.json({ warning: 'OWNER_WHATSAPP_NUMBER / OWNER_PHONE_NUMBER não configurado' }, { status: 200 });
-    }
 
     const knownGoogleIds = new Set<string>();
     const supabaseItems: Array<{
@@ -130,7 +146,7 @@ export async function GET(req: NextRequest) {
     const unifiedItems: UnifiedReportItem[] = supabaseItems.map((s) => s.item);
 
     // Adiciona compromissos criados diretamente no Google Calendar sem duplicar os já vindos do Supabase
-    for (const ev of calendarEvents) {
+    for (const ev of calendarEvents ?? []) {
       if (knownGoogleIds.has(ev.id)) continue;
 
       const evStartParts = getStudioDateParts(new Date(ev.startIso), TIMEZONE);
@@ -165,6 +181,10 @@ export async function GET(req: NextRequest) {
     mensagem += `📅 Data: *${dataFormatada}*\n`;
     mensagem += `📍 Local: ${STUDIO_CONFIG.city}/RS\n\n`;
 
+    if (!calendarEvents) {
+      mensagem += `⚠️ Não consegui ler o Google Agenda agora. Confira no aplicativo se há compromissos marcados só por lá.\n\n`;
+    }
+
     if (unifiedItems.length === 0) {
       mensagem += `Hoje não há atendimentos ou compromissos marcados até o momento.\nTenha um excelente e produtivo dia! 🌸`;
     } else {
@@ -191,30 +211,21 @@ export async function GET(req: NextRequest) {
     }
 
     const whatsappResult = await sendWhatsAppMessage(ownerPhone, mensagem);
-    if (!whatsappResult.success) {
-      return NextResponse.json(
-        {
-          success: false,
-          data: dataFormatada,
-          totalAgendamentos: unifiedItems.length,
-          supabaseCount: supabaseItems.length,
-          googleCalendarExtraCount: unifiedItems.length - supabaseItems.length,
-          whatsappError: whatsappResult.error,
-        },
-        { status: 502 }
-      );
-    }
-
-    return NextResponse.json({
-      success: true,
-      data: dataFormatada,
-      totalAgendamentos: unifiedItems.length,
-      supabaseCount: supabaseItems.length,
-      googleCalendarExtraCount: unifiedItems.length - supabaseItems.length,
-      whatsappSentTo: ownerPhone,
-    });
-  } catch (err: any) {
-    console.error('Erro no cron daily-report:', err);
-    return NextResponse.json({ error: err?.message }, { status: 500 });
+    return NextResponse.json(
+      {
+        success: whatsappResult.success,
+        data: dataFormatada,
+        totalAgendamentos: unifiedItems.length,
+        supabaseCount: supabaseItems.length,
+        googleCalendarExtraCount: unifiedItems.length - supabaseItems.length,
+        googleCalendarDisponivel: calendarEvents !== null,
+        lembretesManha,
+        ...(whatsappResult.success ? {} : { whatsappError: whatsappResult.error }),
+      },
+      { status: whatsappResult.success ? 200 : 502 }
+    );
+  } catch (error) {
+    logError('[CRON] Erro no relatório diário:', error);
+    return NextResponse.json({ success: false, error: 'Falha no relatório diário' }, { status: 500 });
   }
 }

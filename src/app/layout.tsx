@@ -1,22 +1,22 @@
 import type { Metadata, Viewport } from 'next';
-import { Cormorant_Garamond, Plus_Jakarta_Sans } from 'next/font/google';
+import localFont from 'next/font/local';
 import './globals.css';
-import { STUDIO_CONFIG } from '@/lib/constants';
+import { SITE_URL } from '@/lib/site';
 import { DorothyChatWidget } from '@/components/DorothyChatWidget';
 
-const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || 'https://mastudiobeauty.com.br';
-
-const cormorant = Cormorant_Garamond({
-  subsets: ['latin'],
+// Fontes vindas de pacotes npm com versão fixa: a build não depende mais do Google Fonts responder.
+const cormorant = localFont({
+  src: '../../node_modules/@fontsource-variable/cormorant-garamond/files/cormorant-garamond-latin-wght-normal.woff2',
   variable: '--font-cormorant',
-  weight: ['400', '500', '600', '700'],
+  weight: '300 700',
   display: 'swap',
+  adjustFontFallback: 'Times New Roman',
 });
 
-const jakarta = Plus_Jakarta_Sans({
-  subsets: ['latin'],
+const jakarta = localFont({
+  src: '../../node_modules/@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2',
   variable: '--font-jakarta',
-  weight: ['300', '400', '500', '600', '700'],
+  weight: '200 800',
   display: 'swap',
 });
 
@@ -79,110 +79,8 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  // REQ-03: Injeção de Schema JSON-LD (BeautySalon)
-  const salonJsonLd = {
-    '@context': 'https://schema.org',
-    '@type': 'BeautySalon',
-    name: 'MA Studio Beauty',
-    image: `${SITE_URL}/images/og-image.jpg`,
-    '@id': `${SITE_URL}/#salon`,
-    url: SITE_URL,
-    telephone: `+${STUDIO_CONFIG.whatsappNumber}`,
-    priceRange: '$$',
-    address: {
-      '@type': 'PostalAddress',
-      streetAddress: 'Rua Marcírio Ventura de Matos, 750 - Centro',
-      addressLocality: 'Manoel Viana',
-      addressRegion: 'RS',
-      postalCode: '97640-000',
-      addressCountry: 'BR',
-    },
-    geo: {
-      '@type': 'GeoCoordinates',
-      latitude: -29.5888,
-      longitude: -55.4831,
-    },
-    openingHoursSpecification: [
-      {
-        '@type': 'OpeningHoursSpecification',
-        dayOfWeek: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
-        opens: '08:00',
-        closes: '19:00',
-      },
-    ],
-    sameAs: [
-      'https://instagram.com/studioma.beauty',
-      STUDIO_CONFIG.googleReviewUrl,
-    ],
-    founder: {
-      '@type': 'Person',
-      name: 'Maria Aparecida da Silva',
-      jobTitle: 'Nail Designer & Especialista em Estética de Unhas',
-    },
-    hasOfferCatalog: {
-      '@type': 'OfferCatalog',
-      name: 'Catálogo de Serviços Oficiais MA Studio Beauty',
-      itemListElement: [
-        {
-          '@type': 'Offer',
-          itemOffered: {
-            '@type': 'Service',
-            name: 'Esmaltação Tradicional / Gel',
-            description: 'Acabamento sofisticado com esmalte em gel de alta durabilidade e brilho espelhado.',
-          },
-        },
-        {
-          '@type': 'Offer',
-          itemOffered: {
-            '@type': 'Service',
-            name: 'Blindagem de Unhas',
-            description: 'Proteção mecânica e fortalecimento de unhas naturais contra quebras.',
-          },
-        },
-        {
-          '@type': 'Offer',
-          itemOffered: {
-            '@type': 'Service',
-            name: 'Banho de Gel',
-            description: 'Estruturação em gel com ponto de tensão sobre o comprimento natural.',
-          },
-        },
-        {
-          '@type': 'Offer',
-          itemOffered: {
-            '@type': 'Service',
-            name: 'Alongamento Molde F1 e Soft Gel',
-            description: 'Extensão milimétrica com curvatura anatômica e leveza superior.',
-          },
-        },
-        {
-          '@type': 'Offer',
-          itemOffered: {
-            '@type': 'Service',
-            name: 'Manutenção Especializada',
-            description: 'Nivelamento e renovação estrutural para unhas em Gel, Molde F1 e Soft Gel.',
-          },
-        },
-        {
-          '@type': 'Offer',
-          itemOffered: {
-            '@type': 'Service',
-            name: 'Plástica e Spa dos Pés',
-            description: 'Tratamento regenerativo com esfoliação e hidratação profunda dos pés.',
-          },
-        },
-      ],
-    },
-  };
-
   return (
     <html lang="pt-BR" className={`${cormorant.variable} ${jakarta.variable}`}>
-      <head>
-        <script
-          type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(salonJsonLd) }}
-        />
-      </head>
       <body className="min-h-screen bg-[#141213] text-[#FAF7F5] selection:bg-[#D4AF37] selection:text-[#141213]">
         {children}
         <DorothyChatWidget />

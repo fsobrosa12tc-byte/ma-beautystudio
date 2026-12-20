@@ -13,7 +13,7 @@
     <img src="https://img.shields.io/badge/Next.js-App_Router-black?style=for-the-badge&logo=next.js" alt="Next.js" />
     <img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" />
     <img src="https://img.shields.io/badge/GSAP-ScrollTrigger_60fps-88CE02?style=for-the-badge&logo=greensock&logoColor=black" alt="GSAP" />
-    <img src="https://img.shields.io/badge/Gemini_2.5_Flash-AI_Concierge-4285F4?style=for-the-badge&logo=google&logoColor=white" alt="Gemini 2.5 Flash" />
+    <img src="https://img.shields.io/badge/Gemini_3.8_Flash-AI_Concierge-4285F4?style=for-the-badge&logo=google&logoColor=white" alt="Gemini 3.8 Flash" />
     <img src="https://img.shields.io/badge/Supabase-PostgreSQL-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white" alt="Supabase" />
     <img src="https://img.shields.io/badge/Vercel-Serverless-000000?style=for-the-badge&logo=vercel&logoColor=white" alt="Vercel" />
   </p>

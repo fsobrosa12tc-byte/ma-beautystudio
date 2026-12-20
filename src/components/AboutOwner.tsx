@@ -1,6 +1,6 @@
 import React from 'react';
 import Image from 'next/image';
-import { Award, Heart, Sparkles, CheckCircle2 } from 'lucide-react';
+import { Sparkles, CheckCircle2 } from 'lucide-react';
 import { STUDIO_CONFIG } from '@/lib/constants';
 
 export const AboutOwner: React.FC = () => {

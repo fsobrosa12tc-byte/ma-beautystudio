@@ -1,281 +1,187 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSupabaseServerClient } from '@/lib/supabase';
-import { sendWhatsAppMessage, fetchAudioBase64 } from '@/lib/evolution';
-import { transcribeAudioWithWhisper } from '@/lib/whisper';
-import { processConciergeMessage } from '@/lib/dorothy-engine';
+import {
+  appendHistory,
+  asksToStopInvites,
+  claimMessageId,
+  INVITES_OFF_REPLY,
+  isOwnEcho,
+  isPaused,
+  loadSession,
+  turnInvitesOff,
+} from '@/lib/chat-sessions';
+import { buildContingencyReply, processConciergeMessage } from '@/lib/concierge-agent';
+import { withLock } from '@/lib/dorothy-queue';
+import { decodeBase64Media, fetchAudioBase64, sendWhatsAppMessage } from '@/lib/evolution';
+import { logError } from '@/lib/log-safe';
 import { verifyEvolutionWebhook } from '@/lib/request-auth';
-import { claimMessageIdInSession, withDorothySessionLock } from '@/lib/dorothy-queue';
-import { getPhoneSearchVariants } from '@/lib/dorothy-actions';
-import { buildTemporalAnchor } from '@/lib/date-anchor';
+import { getSupabaseServerClient } from '@/lib/supabase';
+import { transcribeAudioWithWhisper } from '@/lib/whisper';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-// Sem sleep no servidor: a "digitação" é simulada pela própria Evolution API (campo delay do sendText).
-const EVOLUTION_REPLY_DELAY_MS = 1500;
-const MESSAGE_ID_TTL_MS = 5 * 60 * 1000; // TTL de 5 minutos para deduplicação síncrona em memória
+const HANDOFF_MS = 60 * 60 * 1000;
+const CONVERSATION_LOCK_WAIT_MS = 20_000;
+const ECHO_RECHECK_MS = 3_000;
+const AUDIO_FALLBACK_REPLY =
+  'Olá! Não consegui ouvir o seu áudio direitinho por aqui. Pode escrever por mensagem o que você gostaria de agendar? 💕';
+const BUSY_REPLY =
+  'Ainda estou terminando de responder sua mensagem anterior 💕 Pode repetir esta última daqui a pouquinho?';
 
-const globalForWebhookDedup = globalThis as unknown as {
-  __dorothyProcessedMessageIds?: Set<string>;
-};
-
-const processedMessageIds: Set<string> =
-  globalForWebhookDedup.__dorothyProcessedMessageIds ??
-  (globalForWebhookDedup.__dorothyProcessedMessageIds = new Set<string>());
-
-/**
- * Registra o message.key.id de forma 100% síncrona em memória (Set com TTL de 5 min).
- * Retorna false imediatamente se o ID já estiver em processamento ou já tiver sido processado,
- * eliminando race conditions entre webhooks duplicados/paralelos da Evolution API.
- */
-function claimInMemoryMessageId(messageId: string): boolean {
-  if (processedMessageIds.has(messageId)) {
-    return false;
-  }
-  processedMessageIds.add(messageId);
-  const timer = setTimeout(() => {
-    processedMessageIds.delete(messageId);
-  }, MESSAGE_ID_TTL_MS);
-  if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
-    timer.unref();
-  }
-  return true;
+interface EvolutionMessageData {
+  key?: {
+    id?: string;
+    fromMe?: boolean;
+    remoteJid?: string;
+    remoteJidAlt?: string;
+    senderPn?: string;
+  };
+  pushName?: string;
+  messageType?: string;
+  base64?: string;
+  message?: {
+    conversation?: string;
+    extendedTextMessage?: { text?: string };
+    audioMessage?: unknown;
+    pttMessage?: unknown;
+    base64?: string;
+  };
 }
 
-function isIgnoredRemoteJid(remoteJid: string): boolean {
-  if (!remoteJid) return true;
-  if (remoteJid.endsWith('@g.us') || remoteJid.includes('@g.us')) return true;
-  if (remoteJid === 'status@broadcast' || remoteJid.includes('@broadcast')) return true;
-  if (remoteJid.includes('@newsletter') || remoteJid.includes('@lid')) return true;
-  return false;
-}
+const ignored = (reason: string) => NextResponse.json({ ignored: true, reason }, { status: 200 });
 
 /**
- * Webhook blindado para Evolution API (Dorothy + Idempotência + Lock Auto-Expirável 20s)
+ * Telefone da conversa individual; vazio para grupos, status e canais.
+ * Contas com privacidade de número chegam como `@lid`: o telefone real vem em remoteJidAlt/senderPn.
  */
+function resolvePhone(key: NonNullable<EvolutionMessageData['key']>): string {
+  const isDirect = key.remoteJid?.endsWith('@s.whatsapp.net') || key.remoteJid?.endsWith('@lid');
+  const jid = [key.remoteJid, key.remoteJidAlt, key.senderPn].find((j) => j?.endsWith('@s.whatsapp.net'));
+  // Em "5555...:12@s.whatsapp.net", o que vem depois de ":" é o aparelho, não o número.
+  const digits = isDirect && jid ? jid.split('@')[0].split(':')[0].replace(/\D/g, '') : '';
+  return digits.length >= 8 && digits.length <= 15 ? digits : '';
+}
+
+function messageText(data: EvolutionMessageData): string {
+  return (data.message?.conversation || data.message?.extendedTextMessage?.text || '').trim();
+}
+
+function isAudio(data: EvolutionMessageData): boolean {
+  return Boolean(
+    data.message?.audioMessage ||
+      data.message?.pttMessage ||
+      data.messageType === 'audioMessage' ||
+      data.messageType === 'pttMessage'
+  );
+}
+
+async function transcribe(data: EvolutionMessageData): Promise<string> {
+  const audio = decodeBase64Media(data.message?.base64 || data.base64) ?? (await fetchAudioBase64({ ...data.key }));
+  return audio ? (await transcribeAudioWithWhisper(audio, 'audio.ogg')).trim() : '';
+}
+
 export async function POST(req: NextRequest) {
-  // Valida segredo apenas se EVOLUTION_WEBHOOK_SECRET estiver configurado
+  const startedAt = Date.now();
   const denied = verifyEvolutionWebhook(req);
   if (denied) return denied;
 
+  let body: { event?: string; instance?: string; data?: EvolutionMessageData };
   try {
-    const body = await req.json();
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'JSON inválido' }, { status: 400 });
+  }
 
-    // Valida se o payload pertence à instância oficial configurada
-    const configuredInstance = (process.env.EVOLUTION_INSTANCE_NAME || '').trim();
-    if (configuredInstance && body?.instance !== configuredInstance) {
-      return NextResponse.json({ error: 'Instância não autorizada' }, { status: 403 });
-    }
+  const configuredInstance = (process.env.EVOLUTION_INSTANCE_NAME || '').trim();
+  if (configuredInstance && body?.instance !== configuredInstance) {
+    return NextResponse.json({ error: 'Instância não autorizada' }, { status: 403 });
+  }
+  if (body?.event !== 'messages.upsert' && body?.event !== 'MESSAGES_UPSERT') return ignored('Evento não monitorado');
 
-    // 1. Filtragem de tipo de evento: só nos interessa mensagens recebidas/atualizadas
-    const event = body?.event;
-    if (event !== 'messages.upsert' && event !== 'MESSAGES_UPSERT') {
-      return NextResponse.json({ ignored: true, reason: 'Evento não monitorado' }, { status: 200 });
-    }
+  const data = body.data;
+  if (!data?.key) return ignored('Payload sem dados de mensagem');
+  const { key } = data;
 
-    const data = body?.data;
-    if (!data || !data.key) {
-      return NextResponse.json({ ignored: true, reason: 'Payload sem dados de mensagem' }, { status: 200 });
-    }
+  const phone = resolvePhone(key);
+  if (!phone) return ignored('Grupo, status, canal ou remetente sem telefone');
 
-    const remoteJid: string = data.key.remoteJid || '';
-
-    // TRAVA 1: Nunca responder grupos (@g.us), status@broadcast ou canais
-    if (isIgnoredRemoteJid(remoteJid)) {
-      return NextResponse.json(
-        { ignored: true, reason: 'Mensagem de grupo, status ou broadcast ignorada' },
-        { status: 200 }
-      );
-    }
-
-    const userPhone = remoteJid.replace(/@s\.whatsapp\.net$/, '').replace(/\D/g, '');
-    if (!userPhone || userPhone.length < 8) {
-      return NextResponse.json({ ignored: true, reason: 'Identificador de telefone inválido' }, { status: 200 });
-    }
-    const phoneVariants = getPhoneSearchVariants(userPhone);
-
+  try {
     const supabase = getSupabaseServerClient();
 
-    // TRAVA DE HUMAN HANDOFF:
-    // Se data.key.fromMe === true, a própria Maria Aparecida respondeu pelo celular -> pausa Dorothy por 60 min
-    if (data.key.fromMe === true) {
-      const pauseUntil = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-
-      await supabase
+    // A Maria Aparecida respondeu pelo celular: pausa a Dorothy por 60 min neste contato.
+    if (key.fromMe === true) {
+      const text = messageText(data);
+      if (text) {
+        if (isOwnEcho(await loadSession(supabase, phone), text)) return ignored('Eco da própria Dorothy');
+        // O eco de um lembrete pode chegar antes de ele ser gravado no histórico.
+        await new Promise((resolve) => setTimeout(resolve, ECHO_RECHECK_MS));
+        if (isOwnEcho(await loadSession(supabase, phone), text)) return ignored('Eco da própria Dorothy');
+      }
+      const { error } = await supabase
         .from('chat_sessions')
         .upsert(
-          {
-            telefone: userPhone,
-            ia_pausada_ate: pauseUntil,
-          },
+          { telefone: phone, ia_pausada_ate: new Date(Date.now() + HANDOFF_MS).toISOString() },
           { onConflict: 'telefone' }
         );
-
-      return NextResponse.json(
-        { success: true, message: 'Human Handoff ativado: Dorothy pausada por 60 minutos para este contato.' },
-        { status: 200 }
-      );
+      if (error) throw new Error(`Erro ao pausar atendimento: ${error.message}`);
+      return NextResponse.json({ success: true, handoff: true });
     }
+    if (key.fromMe !== false) return ignored('Origem da mensagem não informada');
 
-    // TRAVA 2: 100% receptiva — Dorothy só responde mensagens recebidas de clientes (fromMe: false)
-    if (data.key.fromMe !== false) {
-      return NextResponse.json(
-        { ignored: true, reason: 'Apenas mensagens recebidas (fromMe: false) são respondidas pela Dorothy' },
-        { status: 200 }
-      );
-    }
+    const audio = isAudio(data);
+    if (!audio && !messageText(data)) return ignored('Mensagem sem texto ou áudio');
 
-    const rawMessageId = body?.data?.key?.id;
-    const messageId: string | undefined =
-      typeof rawMessageId === 'string' && rawMessageId.trim().length > 0 ? rawMessageId.trim() : undefined;
+    const reply = (text: string) => sendWhatsAppMessage(phone, text, { delayMs: 1_500 });
 
-    // TRAVA 3 (Idempotência Síncrona em Memória - TTL 5 min): bloqueia duplicatas concorrentes antes de qualquer await
-    if (messageId && !claimInMemoryMessageId(messageId)) {
-      return NextResponse.json({ ok: true, duplicated: true, source: 'memory' }, { status: 200 });
-    }
+    // Uma mensagem por vez em cada conversa: evita respostas cruzadas e gravações em dobro.
+    const turn = await withLock(supabase, phone, CONVERSATION_LOCK_WAIT_MS, async () => {
+      let session = await loadSession(supabase, phone);
+      // O descadastro vale mesmo com a Dorothy pausada.
+      const stopInvites = !audio && asksToStopInvites(messageText(data));
+      if (stopInvites) session = await turnInvitesOff(supabase, phone, session);
+      if (isPaused(session)) return 'pausada';
+      if (!(await claimMessageId(supabase, phone, session, key.id?.trim() || undefined))) return 'duplicada';
 
-    // 2. Carrega sessão atual para checar Human Handoff e idempotência persistida no Supabase
-    const { data: initialSession } = await supabase
-      .from('chat_sessions')
-      .select('ia_pausada_ate, historico_mensagens, contexto_atual')
-      .eq('telefone', userPhone)
-      .maybeSingle();
-
-    if (initialSession?.ia_pausada_ate && new Date(initialSession.ia_pausada_ate) > new Date()) {
-      return NextResponse.json(
-        { ignored: true, reason: 'Dorothy temporariamente pausada para atendimento manual' },
-        { status: 200 }
-      );
-    }
-
-    // Idempotência persistida no Supabase contra retentativas e múltiplas instâncias serverless na Vercel
-    const isNewMessage = await claimMessageIdInSession(supabase, userPhone, messageId, initialSession);
-    if (!isNewMessage) {
-      return NextResponse.json({ ok: true, duplicated: true, source: 'supabase' }, { status: 200 });
-    }
-
-    // 3. Extração da mensagem do usuário (Texto ou Áudio via Groq Whisper-large-v3-turbo + fallback Gemini)
-    let userText = '';
-    const message = data.message;
-    const isAudioMessage = Boolean(
-      message?.audioMessage ||
-        message?.pttMessage ||
-        data?.messageType === 'audioMessage' ||
-        data?.messageType === 'pttMessage'
-    );
-
-    if (!message && !isAudioMessage) {
-      return NextResponse.json({ ignored: true, reason: 'Mensagem vazia' }, { status: 200 });
-    }
-
-    if (message?.conversation) {
-      userText = message.conversation;
-    } else if (message?.extendedTextMessage?.text) {
-      userText = message.extendedTextMessage.text;
-    } else if (isAudioMessage) {
-      const inlineBase64 =
-        typeof body?.data?.message?.base64 === 'string'
-          ? body.data.message.base64
-          : typeof body?.data?.base64 === 'string'
-            ? body.data.base64
-            : '';
-
-      let audioBuffer: Buffer | null = null;
-      if (inlineBase64.trim()) {
-        const cleanBase64 = inlineBase64.replace(/^data:[^;]+;base64,/i, '').trim();
-        if (cleanBase64) {
-          audioBuffer = Buffer.from(cleanBase64, 'base64');
+      const userText = audio ? await transcribe(data) : messageText(data);
+      let replyText: string;
+      if (!userText) {
+        replyText = AUDIO_FALLBACK_REPLY;
+      } else if (stopInvites) {
+        replyText = INVITES_OFF_REPLY;
+      } else {
+        try {
+          replyText = await processConciergeMessage({
+            identity: { phone, verified: true },
+            userName: data.pushName,
+            userMessage: userText,
+            conversationHistory: (session?.historico_mensagens || []).map(({ role, content }) => ({ role, content })),
+            startedAt,
+          });
+        } catch (error) {
+          // A cliente nunca fica sem resposta, e a Evolution não reenvia a mesma mensagem em loop.
+          logError('[WEBHOOK] Falha ao processar mensagem:', error);
+          replyText = buildContingencyReply({ phone, verified: true });
         }
       }
 
-      if (!audioBuffer) {
-        audioBuffer = await fetchAudioBase64(data.key);
-      }
-
-      if (audioBuffer) {
-        userText = await transcribeAudioWithWhisper(audioBuffer, 'audio.ogg');
-      }
-
-      if (!userText.trim()) {
-        const fallbackAudioReply =
-          'Olá! Não consegui ouvir o seu áudio direitinho por aqui. Pode escrever por mensagem o que você gostaria de agendar? 💕';
-        await sendWhatsAppMessage(userPhone, fallbackAudioReply, { delayMs: EVOLUTION_REPLY_DELAY_MS });
-        return NextResponse.json({ ok: true, audioFallback: true }, { status: 200 });
-      }
-    }
-
-    userText = userText.trim();
-    if (!userText) {
-      return NextResponse.json({ ignored: true, reason: 'Mensagem sem conteúdo textual/áudio legível' }, { status: 200 });
-    }
-
-    // 4. Atendimento: sem esperas artificiais antes da IA (resposta em ~3 a 5 s)
-    const handleTurn = async () => {
-      const { data: session } = await supabase
-        .from('chat_sessions')
-        .select('ia_pausada_ate, historico_mensagens, contexto_atual')
-        .eq('telefone', userPhone)
-        .maybeSingle();
-
-      if (session?.ia_pausada_ate && new Date(session.ia_pausada_ate) > new Date()) {
-        return { skipped: true as const, reason: 'Dorothy pausada durante atendimento' };
-      }
-
-      const rawHistory =
-        (session?.historico_mensagens as Array<{ role: 'user' | 'assistant'; content: string; messageId?: string }>) ||
-        [];
-      const historyList = rawHistory.map(({ role, content }) => ({ role, content }));
-      const clientPushName = typeof data.pushName === 'string' ? data.pushName.trim() : undefined;
-
-      // Âncora temporal exata em America/Sao_Paulo (data/hora atual + próximos 7 dias compactos)
-      const temporalAnchor = buildTemporalAnchor();
-
-      // 5. Acionamento da Dorothy (usa variações de 8, 12 e 13 dígitos na consulta de cliente/agendamentos)
-      const replyText = await processConciergeMessage({
-        userPhone: phoneVariants.digits,
-        userName: clientPushName,
-        userMessage: userText,
-        conversationHistory: historyList,
-        temporalAnchor,
-      });
-
-      // 6. Atualização do histórico preservando contexto_atual (processed_message_ids)
-      const updatedHistory = [
-        ...rawHistory,
-        { role: 'user' as const, content: userText, ...(messageId ? { messageId } : {}) },
-        { role: 'assistant' as const, content: replyText },
-      ].slice(-16);
-
-      // 7. Envio (delay de 1,8 s simulado pela Evolution API) em paralelo com a gravação do histórico
-      await Promise.all([
-        sendWhatsAppMessage(userPhone, replyText, { delayMs: EVOLUTION_REPLY_DELAY_MS }),
-        supabase
-          .from('chat_sessions')
-          .upsert(
-            {
-              telefone: userPhone,
-              historico_mensagens: updatedHistory,
-              ...(session?.contexto_atual ? { contexto_atual: session.contexto_atual } : {}),
-            },
-            { onConflict: 'telefone' }
-          ),
+      await appendHistory(supabase, phone, session, [
+        { role: 'user', content: userText || '[áudio não compreendido]' },
+        { role: 'assistant', content: replyText },
       ]);
+      const sent = await reply(replyText);
+      return sent.success ? 'respondida' : 'falha-no-envio';
+    });
 
-      return { skipped: false as const, reason: '' };
-    };
-
-    // Lock auto-expirável (20 s). Se continuar ocupado após a espera curta (<= 3 s), a mensagem
-    // é atendida mesmo assim, para nunca ficar sem resposta (o messageId já foi registrado).
-    const lockResult = await withDorothySessionLock(supabase, userPhone, handleTurn);
-    const turn = lockResult.executed ? lockResult.result : await handleTurn();
-
-    if (turn.skipped) {
-      return NextResponse.json({ ignored: true, reason: turn.reason }, { status: 200 });
+    if (!turn.executed) {
+      await reply(BUSY_REPLY);
+      return NextResponse.json({ success: true, status: 'conversa-ocupada' });
     }
-
-    return NextResponse.json({ success: true, replied: true }, { status: 200 });
-  } catch (error: unknown) {
-    console.error('Erro no processamento do webhook Evolution:', error);
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return NextResponse.json({ success: true, status: turn.result });
+  } catch (error) {
+    logError('[WEBHOOK] Erro inesperado:', error);
+    if (key.fromMe === false) {
+      await sendWhatsAppMessage(phone, buildContingencyReply({ phone, verified: true }));
+    }
+    return NextResponse.json({ success: false }, { status: 200 });
   }
 }

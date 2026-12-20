@@ -6,33 +6,45 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start -H 0.0.0.0 -p ${PORT:-3000}",
-    "lint": "next lint",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "frames": "node scripts/generate-frames.js"
   },
   "dependencies": {
-    "@ai-sdk/google": "^1.1.17",
+    "@ai-sdk/google": "^4.0.146",
+    "@fontsource-variable/cormorant-garamond": "^5.3.1",
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.1",
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.49.1",
-    "ai": "^4.1.45",
+    "ai": "^7.1.15",
     "date-fns": "^4.1.0",
     "date-fns-tz": "^3.2.0",
-    "googleapis": "^144.0.0",
-    "groq-sdk": "^0.15.0",
+    "googleapis": "^191.0.0",
     "gsap": "^3.12.7",
     "lucide-react": "^0.475.0",
-    "next": "^15.1.7",
+    "next": "^15.5.31",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint/eslintrc": "^3.3.7",
     "@types/node": "^22.13.4",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "autoprefixer": "^10.4.20",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^15.5.31",
     "ffmpeg-static": "^5.3.0",
-    "postcss": "^8.5.3",
+    "postcss": "^8.5.35",
     "tailwindcss": "^3.4.17",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "$postcss"
+    }
   }
 }

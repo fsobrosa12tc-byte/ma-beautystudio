@@ -1,14 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/admin-auth';
 import { STUDIO_CONFIG } from '@/lib/constants';
+import {
+  ensureEvolutionWebhookConfigured,
+  evolutionConfig,
+  evolutionFetch,
+  getEvolutionState,
+  getWebhookPayload,
+  logEvolutionFailure as logErr,
+  type EvolutionResponse,
+} from '@/lib/evolution';
+import { logError } from '@/lib/log-safe';
 import { alternatePhone, normalizePhone, preferredPairingNumber } from '@/lib/whatsapp-phone';
 
 export const dynamic = 'force-dynamic';
 // O reset da sessão encadeia várias chamadas à Evolution (logout, espera, connect, polling do QR).
 // Sem isto a Vercel corta a função em ~10s e o painel mostra "não foi possível falar com o servidor".
 export const maxDuration = 60;
-
-const DEFAULT_SITE_URL = 'https://ma-beautystudio-theta.vercel.app';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -30,55 +38,9 @@ function suggestedPhone(): string {
 /* Evolution API                                                       */
 /* ------------------------------------------------------------------ */
 
-function evolutionConfig() {
-  const rawUrl = (process.env.EVOLUTION_API_URL || '').trim().replace(/\/$/, '');
-  const baseUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-  const apiKey = (process.env.EVOLUTION_API_KEY || '').trim();
-  const instanceName = (process.env.EVOLUTION_INSTANCE_NAME || 'ma-studio-beauty').trim();
-  const instance = encodeURIComponent(instanceName);
-  return { baseUrl, apiKey, instanceName, instance, configured: Boolean(rawUrl && apiKey) };
-}
-
-async function evolutionFetch(
-  path: string,
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'GET',
-  body?: unknown,
-  timeoutMs = 8_000
-) {
-  const { baseUrl, apiKey } = evolutionConfig();
-  const headers: Record<string, string> = { apikey: apiKey };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-
-  const res = await fetch(`${baseUrl}${path}`, {
-    method,
-    headers,
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    cache: 'no-store',
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const text = await res.text();
-  let json: any = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    // resposta não-JSON
-  }
-  return { ok: res.ok, status: res.status, json, rawText: text };
-}
-
-function logErr(label: string, r: { status: number; json: any; rawText: string }) {
-  console.error('[ADMIN WHATSAPP ERROR]', `${label} HTTP ${r.status}`, r.json || r.rawText);
-}
-
 async function getState(): Promise<{ state: string; missingInstance: boolean }> {
-  const { instance } = evolutionConfig();
-  const r = await evolutionFetch(`/instance/connectionState/${instance}`);
-  if (!r.ok) {
-    logErr(`GET /instance/connectionState/${instance}`, r);
-    if (r.status === 404) return { state: 'missing', missingInstance: true };
-    throw new Error(`connectionState HTTP ${r.status}`);
-  }
-  return { state: r.json?.instance?.state || r.json?.state || 'unknown', missingInstance: false };
+  const state = await getEvolutionState();
+  return { state, missingInstance: state === 'missing' };
 }
 
 /** Número (apenas dígitos) da conta WhatsApp conectada na instância, se a Evolution informar. */
@@ -97,79 +59,6 @@ async function fetchConnectedNumber(): Promise<string | null> {
 }
 
 /* ------------------------------------------------------------------ */
-/* Webhook                                                             */
-/* ------------------------------------------------------------------ */
-
-/**
- * URL do webhook que a Dorothy recebe. Se EVOLUTION_WEBHOOK_SECRET existir, o segredo vai na URL:
- * o webhook rejeita (401) qualquer chamada sem ele e, antes, este painel regravava a URL sem o
- * segredo — o WhatsApp conectava, mas a Dorothy nunca recebia mensagens.
- */
-function buildWebhookUrl(): string {
-  const base = (
-    process.env.EVOLUTION_WEBHOOK_PUBLIC_URL ||
-    process.env.NEXT_PUBLIC_SITE_URL ||
-    DEFAULT_SITE_URL
-  )
-    .trim()
-    .replace(/\/$/, '');
-  const url = `${base}/api/webhooks/evolution`;
-  const secret = (process.env.EVOLUTION_WEBHOOK_SECRET || '').trim();
-  return secret ? `${url}?secret=${encodeURIComponent(secret)}` : url;
-}
-
-function getWebhookConfig() {
-  const url = buildWebhookUrl();
-  return {
-    url,
-    payload: {
-      enabled: true,
-      url,
-      webhookByEvents: false,
-      webhookBase64: true,
-      events: ['MESSAGES_UPSERT'],
-    },
-  };
-}
-
-function isWebhookMatching(raw: any, targetUrl: string): boolean {
-  const cfg = raw?.webhook ?? raw;
-  if (!cfg || typeof cfg !== 'object') return false;
-  const events: unknown[] = Array.isArray(cfg.events) ? cfg.events : [];
-  const byEvents = cfg.webhookByEvents ?? cfg.webhook_by_events;
-  const base64 = cfg.webhookBase64 ?? cfg.webhook_base64;
-  return (
-    cfg.enabled === true &&
-    cfg.url === targetUrl &&
-    byEvents === false &&
-    base64 === true &&
-    events.length === 1 &&
-    events[0] === 'MESSAGES_UPSERT'
-  );
-}
-
-async function ensureEvolutionWebhookConfigured(instance: string): Promise<boolean> {
-  try {
-    const { url, payload } = getWebhookConfig();
-    const current = await evolutionFetch(`/webhook/find/${instance}`);
-    if (current.ok && isWebhookMatching(current.json, url)) return true;
-
-    let setRes = await evolutionFetch(`/webhook/set/${instance}`, 'POST', payload);
-    if (!setRes.ok && setRes.status === 400) {
-      setRes = await evolutionFetch(`/webhook/set/${instance}`, 'POST', { webhook: payload });
-    }
-    if (!setRes.ok) {
-      logErr(`POST /webhook/set/${instance}`, setRes);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('[ADMIN WHATSAPP ERROR]', 'ensureEvolutionWebhookConfigured', err);
-    return false;
-  }
-}
-
-/* ------------------------------------------------------------------ */
 /* QR Code / código de pareamento                                      */
 /* ------------------------------------------------------------------ */
 
@@ -179,7 +68,7 @@ interface QrData {
   count: number | null;
 }
 
-function parseQr(json: any): QrData {
+function parseQr(json: EvolutionResponse['json']): QrData {
   const src = json?.qrcode && typeof json.qrcode === 'object' ? json.qrcode : json;
   const base64: string | undefined = src?.base64 || json?.base64;
   const pairingCode: string | null = src?.pairingCode || json?.pairingCode || null;
@@ -251,7 +140,7 @@ async function startFreshSession(opts: {
   number: string | null;
 }): Promise<{ created: boolean }> {
   const { instance, instanceName } = evolutionConfig();
-  const { payload: webhookPayload } = getWebhookConfig();
+  const webhookPayload = getWebhookPayload();
 
   const create = async () => {
     const res = await evolutionFetch('/instance/create', 'POST', {
@@ -293,7 +182,7 @@ async function startFreshSession(opts: {
 
   const path = `/instance/connect/${instance}${opts.number ? `?number=${encodeURIComponent(opts.number)}` : ''}`;
   const connect = await evolutionFetch(path, 'GET', undefined, 10_000);
-  if (!connect.ok) logErr(`GET ${path}`, connect);
+  if (!connect.ok) logErr('GET /instance/connect', connect);
   return { created: false };
 }
 
@@ -309,7 +198,7 @@ async function startAndCollect(number: string | null, state: string, missingInst
   try {
     const { instance } = evolutionConfig();
     await startFreshSession({ state, missingInstance, number });
-    const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
+    const webhookSynced = await ensureEvolutionWebhookConfigured();
     const qr = await pollQr(instance, Boolean(number));
     return { webhookSynced, qr };
   } finally {
@@ -382,7 +271,7 @@ export async function GET(req: NextRequest) {
 
     if (state === 'open') {
       // Também no polling: é aqui que o painel descobre que o iPhone terminou de parear.
-      const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
+      const webhookSynced = await ensureEvolutionWebhookConfigured();
       const connectedNumber = await fetchConnectedNumber();
       return NextResponse.json(payload({ connected: true, state, webhookSynced, connectedNumber }));
     }
@@ -409,7 +298,7 @@ export async function GET(req: NextRequest) {
     return qrResponse(state, null, webhookSynced, qr);
   } catch (err) {
     if (err instanceof BusyError) return BUSY_RESPONSE();
-    console.error('[ADMIN WHATSAPP ERROR]', 'GET /api/admin/whatsapp:', err);
+    logError('[ADMIN WHATSAPP ERROR] GET:', err);
     return NextResponse.json({ error: 'Falha ao consultar a Evolution API' }, { status: 502 });
   }
 }
@@ -429,9 +318,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Evolution API não configurada no servidor' }, { status: 500 });
   }
 
-  let body: { action?: string; number?: string } = {};
+  let body: { action?: string; number?: string; exact?: boolean } = {};
   try {
-    body = (await req.json()) as { action?: string; number?: string };
+    body = (await req.json()) as typeof body;
   } catch {
     // corpo vazio mantém ação padrão 'logout'
   }
@@ -444,7 +333,7 @@ export async function POST(req: NextRequest) {
         const typed = normalizePhone(body?.number);
         // O painel já manda a forma alternativa quando o usuário aciona "tentar sem/com o 9":
         // nesse caso `exact` evita que a preferência automática desfaça a escolha dele.
-        number = typed && !(body as { exact?: boolean }).exact ? preferredPairingNumber(typed) : typed;
+        number = typed && !body.exact ? preferredPairingNumber(typed) : typed;
         if (!number) {
           return NextResponse.json(
             { error: 'Número inválido. Digite o número do WhatsApp do iPhone com DDD, ex.: (55) 99928-9056.' },
@@ -455,7 +344,7 @@ export async function POST(req: NextRequest) {
 
       const { state, missingInstance } = await getState();
       if (state === 'open' && action === 'connect') {
-        const webhookSynced = await ensureEvolutionWebhookConfigured(instance);
+        const webhookSynced = await ensureEvolutionWebhookConfigured();
         return NextResponse.json(payload({ connected: true, state, webhookSynced, connectedNumber: await fetchConnectedNumber() }));
       }
 
@@ -471,7 +360,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: true });
   } catch (err) {
     if (err instanceof BusyError) return BUSY_RESPONSE();
-    console.error('[ADMIN WHATSAPP ERROR]', 'POST /api/admin/whatsapp:', err);
+    logError('[ADMIN WHATSAPP ERROR] POST:', err);
     return NextResponse.json({ error: 'Falha ao operar a Evolution API' }, { status: 502 });
   }
 }

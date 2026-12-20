@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { logError } from './log-safe';
 import { getSupabaseServerClient } from './supabase';
 
 export interface StudioScheduleConfig {
@@ -68,7 +69,7 @@ export async function getStudioScheduleConfig(client?: SupabaseClient): Promise<
   }
 
   if (error && !isMissingTableError(error)) {
-    console.warn('[STUDIO CONFIG] Erro ao ler configuracoes_estudio:', error.message);
+    logError('[STUDIO CONFIG] Erro ao ler configuracoes_estudio:', error);
   }
 
   const { data: fallbackRow } = await supabase
@@ -135,4 +136,20 @@ export async function updateStudioScheduleConfig(
   }
 
   return next;
+}
+
+/** Horário de funcionamento para o site, no mesmo formato que a Dorothy usa para agendar. */
+export async function getPublicSchedule(): Promise<StudioScheduleConfig> {
+  try {
+    return await getStudioScheduleConfig();
+  } catch (error) {
+    logError('[STUDIO CONFIG] Horário padrão usado no site:', error);
+    return DEFAULT_STUDIO_SCHEDULE_CONFIG;
+  }
+}
+
+export function describeOpeningDays({ liberarSabado, liberarDomingo }: StudioScheduleConfig): string {
+  if (liberarSabado && liberarDomingo) return 'Todos os dias';
+  if (liberarSabado) return 'Segunda a Sábado';
+  return liberarDomingo ? 'Segunda a Sexta e Domingo' : 'Segunda a Sexta';
 }

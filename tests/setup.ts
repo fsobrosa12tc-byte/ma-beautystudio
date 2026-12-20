@@ -1,0 +1,11 @@
+process.env.SUPABASE_SERVICE_ROLE_KEY = 'teste';
+process.env.GOOGLE_CLIENT_EMAIL = 'teste@example.com';
+process.env.GOOGLE_PRIVATE_KEY = 'teste';
+process.env.GOOGLE_CALENDAR_ID = 'agenda-teste';
+process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'teste';
+process.env.GROQ_API_KEY = 'teste';
+process.env.EVOLUTION_API_URL = 'https://evolution.test';
+process.env.EVOLUTION_API_KEY = 'chave-teste';
+process.env.EVOLUTION_INSTANCE_NAME = 'instancia-teste';
+process.env.CRON_SECRET = 'cron-teste';
+process.env.OWNER_WHATSAPP_NUMBER = '5555999990000';

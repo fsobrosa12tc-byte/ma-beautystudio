@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { ExternalLink, MessageCircleHeart, Send, Sparkles, Trash2, X } from 'lucide-react';
 import { STUDIO_CONFIG } from '@/lib/constants';
@@ -14,25 +15,44 @@ interface ChatMessage {
 interface StoredChatState {
   messages: ChatMessage[];
   clientPhone: string | null;
-  clientName: string | null;
   updatedAt: number;
 }
 
-const STORAGE_KEY = 'ma_studio_dorothy_chat_v1';
+const STORAGE_KEY = 'ma_studio_dorothy_chat_v2';
+/** Versão antiga, que guardava no navegador o nome vindo do cadastro. */
+const OLD_STORAGE_KEY = 'ma_studio_dorothy_chat_v1';
+const MAX_CHARS = 1000;
 const INACTIVITY_TTL_MS = 2 * 60 * 60 * 1000; // 2 horas de inatividade
 
 const WELCOME_MESSAGE: ChatMessage = {
   id: 'welcome',
   role: 'assistant',
   content:
-    'Olá! Eu sou a Dorothy, concierge do MA Studio Beauty ✨\nComo posso ajudar você hoje? Se quiser agendar ou consultar seu horário, me diga seu nome completo e WhatsApp com DDD.',
+    'Olá! Eu sou a Dorothy, concierge do MA Studio Beauty ✨\nComo posso ajudar você hoje? Se quiser agendar, me diga seu nome completo e WhatsApp com DDD.',
 };
+
+const CONNECTION_ERROR =
+  'Tive uma rápida instabilidade de conexão aqui no site. Pode tentar enviar novamente em alguns segundos? 💕';
 
 const QUICK_SUGGESTIONS = [
   'Quero agendar um horário',
   'Ver serviços e valores',
-  'Consultar ou remarcar meu horário',
 ];
+
+const whatsappUrl = (text: string) => `https://wa.me/${STUDIO_CONFIG.whatsappNumber}?text=${encodeURIComponent(text)}`;
+
+/** Mostra como link clicável os endereços que aparecem nas respostas. */
+function renderWithLinks(text: string): React.ReactNode[] {
+  return text.split(/(https?:\/\/[^\s]+)/g).map((part, i) =>
+    i % 2 === 1 ? (
+      <a key={i} href={part} target="_blank" rel="noopener noreferrer" className="underline text-[#D4AF37] break-all">
+        {part.replace(/^https?:\/\//, '')}
+      </a>
+    ) : (
+      part
+    )
+  );
+}
 
 export function openDorothyChat(initialMessage?: string) {
   if (typeof window === 'undefined') return;
@@ -51,7 +71,6 @@ export const DorothyChatWidget: React.FC = () => {
   const [hydrated, setHydrated] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_MESSAGE]);
   const [clientPhone, setClientPhone] = useState<string | null>(null);
-  const [clientName, setClientName] = useState<string | null>(null);
   const [inputValue, setInputValue] = useState('');
   const [isTyping, setIsTyping] = useState(false);
 
@@ -60,6 +79,7 @@ export const DorothyChatWidget: React.FC = () => {
 
   useEffect(() => {
     try {
+      localStorage.removeItem(OLD_STORAGE_KEY);
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<StoredChatState>;
@@ -72,7 +92,6 @@ export const DorothyChatWidget: React.FC = () => {
             setMessages(parsed.messages);
           }
           if (typeof parsed.clientPhone === 'string') setClientPhone(parsed.clientPhone);
-          if (typeof parsed.clientName === 'string') setClientName(parsed.clientName);
         }
       }
     } catch {
@@ -88,22 +107,28 @@ export const DorothyChatWidget: React.FC = () => {
       const payload: StoredChatState = {
         messages: messages.slice(-30),
         clientPhone,
-        clientName,
         updatedAt: Date.now(),
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignora erro de quota
     }
-  }, [messages, clientPhone, clientName, hydrated]);
+  }, [messages, clientPhone, hydrated]);
 
   useEffect(() => {
-    if (isOpen) {
-      scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-      const t = setTimeout(() => inputRef.current?.focus(), 120);
-      return () => clearTimeout(t);
-    }
+    if (isOpen) scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [isOpen, messages, isTyping]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    // No celular o foco automático abriria o teclado por cima da conversa.
+    if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) inputRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen]);
 
   const sendMessage = useCallback(
     async (rawText: string) => {
@@ -123,7 +148,8 @@ export const DorothyChatWidget: React.FC = () => {
 
       try {
         const apiMessages = nextMessages
-          .filter((m) => m.id !== 'welcome')
+          .filter((m) => m.id !== 'welcome' && !m.id.startsWith('e-'))
+          .slice(-13)
           .map((m) => ({ role: m.role, content: m.content }));
 
         const res = await fetch('/api/chat', {
@@ -132,26 +158,20 @@ export const DorothyChatWidget: React.FC = () => {
           body: JSON.stringify({
             messages: apiMessages,
             clientPhone,
-            clientName,
           }),
         });
 
-        const data = (await res.json()) as {
-          reply?: string;
-          detectedClient?: { name?: string | null; phone?: string | null };
-          error?: string;
-        };
+        const data = (await res.json()) as { reply?: string; clientPhone?: string | null; error?: string };
 
         if (!res.ok || !data.reply) {
-          throw new Error(data.error || 'Não consegui responder agora.');
+          setMessages((prev) => [
+            ...prev,
+            { id: `e-${Date.now()}`, role: 'assistant', content: data.error || CONNECTION_ERROR },
+          ]);
+          return;
         }
 
-        if (data.detectedClient?.phone) {
-          setClientPhone(data.detectedClient.phone);
-        }
-        if (data.detectedClient?.name) {
-          setClientName(data.detectedClient.name);
-        }
+        if (data.clientPhone) setClientPhone(data.clientPhone);
 
         setMessages((prev) => [
           ...prev,
@@ -167,15 +187,14 @@ export const DorothyChatWidget: React.FC = () => {
           {
             id: `e-${Date.now()}`,
             role: 'assistant',
-            content:
-              'Tive uma rápida instabilidade de conexão aqui no site. Pode tentar enviar novamente em alguns segundos? 💕',
+            content: CONNECTION_ERROR,
           },
         ]);
       } finally {
         setIsTyping(false);
       }
     },
-    [messages, clientPhone, clientName, isTyping]
+    [messages, clientPhone, isTyping]
   );
 
   useEffect(() => {
@@ -200,7 +219,6 @@ export const DorothyChatWidget: React.FC = () => {
   const handleClear = () => {
     setMessages([WELCOME_MESSAGE]);
     setClientPhone(null);
-    setClientName(null);
     try {
       localStorage.removeItem(STORAGE_KEY);
     } catch {
@@ -262,9 +280,7 @@ export const DorothyChatWidget: React.FC = () => {
                   Dorothy • Concierge Online
                 </h2>
                 <a
-                  href={`https://wa.me/${STUDIO_CONFIG.whatsappNumber}?text=${encodeURIComponent(
-                    'Olá, Maria Aparecida! Gostaria de agendar um horário no MA Studio Beauty.'
-                  )}`}
+                  href={whatsappUrl('Olá, Maria Aparecida! Gostaria de agendar um horário no MA Studio Beauty.')}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-[11px] text-[#D4AF37]/85 hover:text-[#D4AF37] transition"
@@ -299,7 +315,10 @@ export const DorothyChatWidget: React.FC = () => {
           </div>
 
           {/* Lista de mensagens */}
-          <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 bg-[#0D0D0D]">
+          <div
+            aria-live="polite"
+            className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-3 bg-[#0D0D0D]"
+          >
             {messages.map((msg) => {
               const isUser = msg.role === 'user';
               return (
@@ -314,7 +333,7 @@ export const DorothyChatWidget: React.FC = () => {
                         : 'bg-[#161616] text-[#FAF7F5] border border-[#D4AF37]/20 rounded-bl-sm'
                     }`}
                   >
-                    {msg.content}
+                    {isUser ? msg.content : renderWithLinks(msg.content)}
                   </div>
                 </div>
               );
@@ -332,6 +351,16 @@ export const DorothyChatWidget: React.FC = () => {
                     {suggestion}
                   </button>
                 ))}
+                {/* Só no WhatsApp o número é reconhecido; aqui qualquer pessoa poderia digitar o de outra. */}
+                <a
+                  href={whatsappUrl('Olá! Gostaria de consultar ou remarcar meu horário.')}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-left text-xs px-3 py-2 rounded-xl bg-[#161616] text-[#D4AF37] border border-[#D4AF37]/30 hover:bg-[#D4AF37]/10 hover:border-[#D4AF37] transition"
+                >
+                  Consultar ou remarcar no WhatsApp
+                  <ExternalLink className="w-3 h-3" />
+                </a>
               </div>
             )}
 
@@ -362,8 +391,10 @@ export const DorothyChatWidget: React.FC = () => {
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
               placeholder="Digite sua mensagem..."
-              disabled={isTyping}
-              className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#0D0D0D] text-sm text-[#FAF7F5] placeholder:text-[#D5D0CC]/45 border border-white/10 focus:outline-none focus:border-[#D4AF37]/60 disabled:opacity-60"
+              aria-label="Sua mensagem"
+              maxLength={MAX_CHARS}
+              enterKeyHint="send"
+              className="flex-1 min-w-0 min-h-[44px] px-3.5 rounded-xl bg-[#0D0D0D] text-base text-[#FAF7F5] placeholder:text-[#D5D0CC]/45 border border-white/10 focus:outline-none focus:border-[#D4AF37]/60"
             />
             <button
               type="submit"
@@ -374,6 +405,13 @@ export const DorothyChatWidget: React.FC = () => {
               <Send className="w-4 h-4" />
             </button>
           </form>
+          <p className="px-3 pb-2 bg-[#161616] text-[10px] leading-snug text-center text-[#D5D0CC]/70">
+            Atendimento por inteligência artificial. Veja como usamos seus dados na{' '}
+            <Link href="/privacidade" className="underline hover:text-[#D4AF37]">
+              Política de Privacidade
+            </Link>
+            .
+          </p>
         </div>
       )}
     </>

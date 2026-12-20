@@ -1,13 +1,20 @@
+import { revalidatePath } from 'next/cache';
 import { NextRequest, NextResponse } from 'next/server';
-import { google } from 'googleapis';
 import { fromZonedTime } from 'date-fns-tz';
 import { requireAdminApi } from '@/lib/admin-auth';
 import { getStudioDateParts } from '@/lib/date-anchor';
-import { cancelAppointmentEvent, updateAppointmentEvent } from '@/lib/google-calendar';
+import {
+  cancelAppointmentEvent,
+  getCalendarClient,
+  getCalendarId,
+  updateAppointmentEvent,
+} from '@/lib/google-calendar';
+import { logError } from '@/lib/log-safe';
 import { getStudioScheduleConfig, updateStudioScheduleConfig } from '@/lib/studio-config';
 import { getSupabaseServerClient } from '@/lib/supabase';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 
@@ -41,27 +48,20 @@ function monthBounds(monthParam: string | null) {
   return { month: monthStr, startIso, endIso };
 }
 
+/** Compromissos criados direto no Google Agenda; null quando o Google não responde. */
 async function fetchBlocks(startIso: string, endIso: string, knownEventIds: Set<string>) {
   try {
-    const email = process.env.GOOGLE_CLIENT_EMAIL;
-    const key = (process.env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g, '\n');
-    const calendarId = process.env.GOOGLE_CALENDAR_ID;
-    if (!email || !key || !calendarId) return [];
-
-    const auth = new google.auth.JWT({
-      email,
-      key,
-      scopes: ['https://www.googleapis.com/auth/calendar.readonly'],
-    });
-    const calendar = google.calendar({ version: 'v3', auth });
-    const res = await calendar.events.list({
-      calendarId,
-      timeMin: startIso,
-      timeMax: endIso,
-      singleEvents: true,
-      orderBy: 'startTime',
-      maxResults: 250,
-    });
+    const res = await getCalendarClient().events.list(
+      {
+        calendarId: getCalendarId(),
+        timeMin: startIso,
+        timeMax: endIso,
+        singleEvents: true,
+        orderBy: 'startTime',
+        maxResults: 2500,
+      },
+      { timeout: 8_000 }
+    );
 
     const blocks: { id: string; inicio: string; fim: string; titulo: string }[] = [];
     for (const e of res.data.items || []) {
@@ -84,8 +84,8 @@ async function fetchBlocks(startIso: string, endIso: string, knownEventIds: Set<
     }
     return blocks;
   } catch (err) {
-    console.error('Falha ao sincronizar bloqueios do Google Calendar:', err);
-    return [];
+    logError('Falha ao sincronizar bloqueios do Google Calendar:', err);
+    return null;
   }
 }
 
@@ -113,7 +113,7 @@ export async function GET(req: NextRequest) {
     ]);
 
     if (agResult.error) {
-      console.error('Erro ao listar agendamentos:', agResult.error);
+      logError('Erro ao listar agendamentos:', agResult.error);
       return NextResponse.json({ error: 'Falha ao carregar agendamentos' }, { status: 500 });
     }
 
@@ -148,10 +148,11 @@ export async function GET(req: NextRequest) {
         duracaoMinutos: Number(s.duracao_minutos) || 60,
       })),
       agendamentos,
-      bloqueios,
+      bloqueios: bloqueios ?? [],
+      googleAgendaDisponivel: bloqueios !== null,
     });
   } catch (err) {
-    console.error('Erro /api/admin/agenda GET:', err);
+    logError('Erro /api/admin/agenda GET:', err);
     return NextResponse.json({ error: 'Falha ao carregar a agenda' }, { status: 500 });
   }
 }
@@ -164,7 +165,7 @@ async function handleEditAppointment(body: Record<string, unknown>) {
   let novaDataHoraInicioIso: string | undefined;
   const novaData = typeof body.novaData === 'string' ? body.novaData.trim() : '';
   const novoHorario = typeof body.novoHorario === 'string' ? body.novoHorario.trim() : '';
-  if (novaData && novoHorario) {
+  if (novaData || novoHorario) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(novaData) || !/^\d{2}:\d{2}$/.test(novoHorario)) {
       return NextResponse.json({ error: 'Formato inválido para novaData (YYYY-MM-DD) ou novoHorario (HH:mm)' }, { status: 400 });
     }
@@ -221,6 +222,7 @@ export async function PATCH(req: NextRequest) {
         horarioFim: typeof body.horarioFim === 'string' ? body.horarioFim : undefined,
         intervaloMinutos: typeof body.intervaloMinutos === 'number' ? body.intervaloMinutos : undefined,
       });
+      revalidatePath('/'); // o site mostra o mesmo horário
       return NextResponse.json({ success: true, config });
     }
 
@@ -237,7 +239,7 @@ export async function PATCH(req: NextRequest) {
 
     return NextResponse.json({ error: 'Ação inválida' }, { status: 400 });
   } catch (err) {
-    console.error('Erro /api/admin/agenda PATCH:', err);
+    logError('Erro /api/admin/agenda PATCH:', err);
     return NextResponse.json({ error: 'Falha ao processar alteração na agenda' }, { status: 500 });
   }
 }
@@ -251,7 +253,7 @@ export async function PUT(req: NextRequest) {
     const body = (await req.json()) as Record<string, unknown>;
     return await handleEditAppointment(body);
   } catch (err) {
-    console.error('Erro /api/admin/agenda PUT:', err);
+    logError('Erro /api/admin/agenda PUT:', err);
     return NextResponse.json({ error: 'Falha ao editar agendamento' }, { status: 500 });
   }
 }
@@ -268,7 +270,7 @@ export async function DELETE(req: NextRequest) {
     const motivo = typeof body.motivo === 'string' ? body.motivo : undefined;
     return await handleCancelAppointment(agendamentoId, motivo);
   } catch (err) {
-    console.error('Erro /api/admin/agenda DELETE:', err);
+    logError('Erro /api/admin/agenda DELETE:', err);
     return NextResponse.json({ error: 'Falha ao cancelar agendamento' }, { status: 500 });
   }
 }

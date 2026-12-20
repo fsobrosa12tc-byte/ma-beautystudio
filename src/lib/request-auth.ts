@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'crypto';
+import { createHash, createHmac, timingSafeEqual } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 
 /** Comparação em tempo constante (evita vazar o segredo por tempo de resposta). */
@@ -27,21 +27,21 @@ export function verifyCronRequest(req: NextRequest): NextResponse | null {
 }
 
 /**
- * Protege o webhook da Evolution API quando EVOLUTION_WEBHOOK_SECRET está configurado.
- * Aceita o segredo nos headers `x-webhook-secret` ou `apikey`, ou na URL (`?secret=...`).
- * Quando EVOLUTION_WEBHOOK_SECRET não está definido, não bloqueia a requisição
- * (a validação de instância oficial continua ativa na rota do webhook).
+ * Segredo do webhook. Usa EVOLUTION_WEBHOOK_SECRET ou, na falta dele, um valor derivado da chave da
+ * Evolution, para o webhook nunca ficar aberto por esquecimento de uma variável.
  */
+export function getEvolutionWebhookSecret(): string {
+  const configured = (process.env.EVOLUTION_WEBHOOK_SECRET || '').trim();
+  if (configured) return configured;
+  const apiKey = (process.env.EVOLUTION_API_KEY || '').trim();
+  return apiKey ? createHmac('sha256', apiKey).update('ma-studio-webhook-v1').digest('hex').slice(0, 40) : '';
+}
+
+/** Só aceita chamadas com o segredo (header `x-webhook-secret` ou `?secret=` na URL). Falha fechada. */
 export function verifyEvolutionWebhook(req: NextRequest): NextResponse | null {
-  const secret = (process.env.EVOLUTION_WEBHOOK_SECRET || '').trim();
-  if (!secret) {
-    return null;
-  }
-  const provided =
-    req.headers.get('x-webhook-secret') ||
-    req.headers.get('apikey') ||
-    req.nextUrl.searchParams.get('secret') ||
-    '';
+  const secret = getEvolutionWebhookSecret();
+  if (!secret) return NextResponse.json({ error: 'Webhook não configurado' }, { status: 503 });
+  const provided = req.headers.get('x-webhook-secret') || req.nextUrl.searchParams.get('secret') || '';
   if (!safeEqual(provided.trim(), secret)) {
     return NextResponse.json({ error: 'Não autorizado' }, { status: 401 });
   }

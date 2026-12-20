@@ -3,7 +3,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Image from 'next/image';
 import { Sparkles, Calendar, ChevronDown, Award, MapPin } from 'lucide-react';
-import { STUDIO_CONFIG } from '@/lib/constants';
 import { openDorothyChat } from './DorothyChatWidget';
 
 /**
@@ -22,6 +21,10 @@ const SCROLL_SCREENS_MOBILE = 4;
 const SCROLL_SCREENS_DESKTOP = 5;
 const SMOOTHING = 0.14;
 const PRELOAD_CONCURRENCY = 6;
+/** No celular basta 1 a cada 2 quadros: metade dos downloads, sem diferença visível na rolagem. */
+const FRAME_STEP_MOBILE = 2;
+/** Quadro único mostrado com movimento reduzido ou economia de dados. */
+const STATIC_FRAME = Math.round(0.85 * (FRAME_COUNT - 1));
 
 /** Fração da rolagem em que o texto de abertura some / o texto final aparece. */
 const INTRO_FADE_END = 0.14;
@@ -31,6 +34,23 @@ const OUTRO_FADE_END = 0.96;
 const frameSrc = (index: number) => `/frames/frame-${String(index + 1).padStart(3, '0')}.webp`;
 const clamp01 = (n: number) => Math.min(1, Math.max(0, n));
 
+type Mode = 'static' | 'mobile' | 'desktop';
+
+function detectMode(): Mode {
+  const { connection } = navigator as Navigator & { connection?: { saveData?: boolean } };
+  if (connection?.saveData || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 'static';
+  return window.matchMedia('(min-width: 768px)').matches ? 'desktop' : 'mobile';
+}
+
+/** Ordem de carregamento: primeiro quadros espaçados, depois os do meio, para rolagens rápidas. */
+function loadingOrder(step: number): number[] {
+  const order = new Set<number>();
+  for (let stride = step * 16; stride >= step; stride /= 2) {
+    for (let i = 0; i < FRAME_COUNT; i += stride) order.add(i);
+  }
+  return [...order];
+}
+
 export const HeroScrollCanvas: React.FC = () => {
   const sectionRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -39,24 +59,16 @@ export const HeroScrollCanvas: React.FC = () => {
   const framesRef = useRef<(HTMLImageElement | null)[]>(new Array(FRAME_COUNT).fill(null));
 
   const [canvasReady, setCanvasReady] = useState(false);
-  const [reducedMotion, setReducedMotion] = useState(false);
-  const [isDesktop, setIsDesktop] = useState(false);
+  const [mode, setMode] = useState<Mode | null>(null);
+  const reducedMotion = mode === 'static';
 
-  // Preferências do aparelho: movimento reduzido e largura da tela.
+  // Preferências do aparelho: movimento reduzido, economia de dados e largura da tela.
   useEffect(() => {
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const desktop = window.matchMedia('(min-width: 768px)');
-    const sync = () => {
-      setReducedMotion(reduced.matches);
-      setIsDesktop(desktop.matches);
-    };
+    const queries = ['(prefers-reduced-motion: reduce)', '(min-width: 768px)'].map((q) => window.matchMedia(q));
+    const sync = () => setMode(detectMode());
     sync();
-    reduced.addEventListener('change', sync);
-    desktop.addEventListener('change', sync);
-    return () => {
-      reduced.removeEventListener('change', sync);
-      desktop.removeEventListener('change', sync);
-    };
+    queries.forEach((q) => q.addEventListener('change', sync));
+    return () => queries.forEach((q) => q.removeEventListener('change', sync));
   }, []);
 
   useEffect(() => {
@@ -64,12 +76,14 @@ export const HeroScrollCanvas: React.FC = () => {
     const section = sectionRef.current;
     const intro = introRef.current;
     const outro = outroRef.current;
-    if (!canvas || !section) return;
+    if (!canvas || !section || !mode) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     let cancelled = false;
     let raf = 0;
+    const step = mode === 'mobile' ? FRAME_STEP_MOBILE : 1;
+    const lastFrame = Math.floor((FRAME_COUNT - 1) / step) * step;
     // Com movimento reduzido mostramos um quadro estático (perto do final do vídeo).
     let target = reducedMotion ? 0.85 : 0;
     let current = target;
@@ -77,7 +91,7 @@ export const HeroScrollCanvas: React.FC = () => {
 
     /** Desenha o frame correspondente a `current` (ou o carregado mais próximo). */
     const draw = (force = false) => {
-      const wanted = Math.min(FRAME_COUNT - 1, Math.round(current * (FRAME_COUNT - 1)));
+      const wanted = reducedMotion ? STATIC_FRAME : Math.round((current * lastFrame) / step) * step;
       if (!force && wanted === lastDrawn) return;
 
       let img: HTMLImageElement | null = null;
@@ -162,29 +176,46 @@ export const HeroScrollCanvas: React.FC = () => {
       onScroll();
     };
 
-    // Pré-carrega os frames em ordem, poucos por vez (não trava o celular).
-    let next = 0;
-    const worker = async () => {
-      while (!cancelled) {
-        const i = next++;
-        if (i >= FRAME_COUNT) return;
-        await new Promise<void>((resolve) => {
-          const img = new window.Image();
-          img.decoding = 'async';
-          img.onload = () => {
-            if (cancelled) return resolve();
+    const loadFrame = (i: number) =>
+      new Promise<void>((resolve) => {
+        if (framesRef.current[i]) return resolve();
+        const img = new window.Image();
+        img.decoding = 'async';
+        img.onload = () => {
+          if (!cancelled) {
             framesRef.current[i] = img;
-            if (i === 0) setCanvasReady(true);
-            const currentIdx = Math.round(current * (FRAME_COUNT - 1));
-            if (Math.abs(i - currentIdx) <= 1) draw(true);
-            resolve();
-          };
-          img.onerror = () => resolve(); // frame com falha: o vizinho cobre
-          img.src = frameSrc(i);
-        });
-      }
+            setCanvasReady(true);
+            if (lastDrawn === -1) draw(true); // havia um quadro substituto (ou nenhum) na tela
+          }
+          resolve();
+        };
+        img.onerror = () => resolve(); // frame com falha: o vizinho cobre
+        img.src = frameSrc(i);
+      });
+
+    // O 1º quadro vem já; os demais só depois que a página carregou (ou na primeira rolagem),
+    // para não disputar a conexão com textos e imagens.
+    let preloadStarted = false;
+    const startPreload = () => {
+      if (preloadStarted || cancelled) return;
+      preloadStarted = true;
+      const queue = loadingOrder(step);
+      const worker = async () => {
+        for (let i = queue.shift(); i !== undefined && !cancelled; i = queue.shift()) await loadFrame(i);
+      };
+      for (let w = 0; w < PRELOAD_CONCURRENCY; w++) void worker();
     };
-    for (let w = 0; w < PRELOAD_CONCURRENCY; w++) void worker();
+    let preloadTimer: ReturnType<typeof setTimeout> | undefined;
+    const schedulePreload = () => {
+      preloadTimer = setTimeout(startPreload, 1_200);
+    };
+
+    void loadFrame(reducedMotion ? STATIC_FRAME : 0);
+    if (!reducedMotion) {
+      window.addEventListener('scroll', startPreload, { passive: true, once: true });
+      if (document.readyState === 'complete') schedulePreload();
+      else window.addEventListener('load', schedulePreload, { once: true });
+    }
 
     resize();
     onScroll();
@@ -196,16 +227,15 @@ export const HeroScrollCanvas: React.FC = () => {
     return () => {
       cancelled = true;
       cancelAnimationFrame(raf);
+      clearTimeout(preloadTimer);
+      window.removeEventListener('load', schedulePreload);
+      window.removeEventListener('scroll', startPreload);
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onResize);
     };
-  }, [reducedMotion]);
+  }, [mode, reducedMotion]);
 
-  const whatsappLink = `https://wa.me/${STUDIO_CONFIG.whatsappNumber}?text=${encodeURIComponent(
-    'Olá, Maria Aparecida! Gostaria de agendar um atendimento exclusivo no MA Studio Beauty.'
-  )}`;
-
-  const screens = isDesktop ? SCROLL_SCREENS_DESKTOP : SCROLL_SCREENS_MOBILE;
+  const screens = mode === 'desktop' ? SCROLL_SCREENS_DESKTOP : SCROLL_SCREENS_MOBILE;
   // altura total = 1 tela (a que fica "presa") + N telas de rolagem do vídeo
   const sectionStyle: React.CSSProperties = reducedMotion ? { height: '100svh' } : { height: `${(screens + 1) * 100}svh` };
 

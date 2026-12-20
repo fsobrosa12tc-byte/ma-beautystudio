@@ -1,86 +1,66 @@
-import { createGoogleGenerativeAI } from '@ai-sdk/google';
-import { generateText, tool } from 'ai';
-import { fromZonedTime } from 'date-fns-tz';
+import { createGoogle } from '@ai-sdk/google';
+import { generateText, isStepCount, tool } from 'ai';
 import { z } from 'zod';
-import {
-  cancelAppointmentEvent,
-  createAppointmentEvent,
-  findNextOpenDaysList,
-  getAvailableSlots,
-  rescheduleAppointmentEvent,
-  updateAppointmentEvent,
-} from './google-calendar';
+import { findNextOpenDaysList, getAvailableSlots } from './google-calendar';
 import { OFFICIAL_SERVICES, STUDIO_CONFIG } from './constants';
 import { buildTemporalAnchor, getStudioDateParts, type TemporalAnchor } from './date-anchor';
 import {
+  claimsUnexecutedAction,
   executeDorothyActionIfPresent,
-  findCatalogService,
+  expandMenuReply,
   isWithinDaysAhead,
   loadLiveAgendaSnapshot,
-  namesMatch,
+  MAX_DAYS_AHEAD,
   normalizeDateInput,
-  normalizeTimeInput,
-  phonesMatch,
-  searchFutureAppointments,
-  type CatalogServiceItem,
+  performCancel,
+  performCreate,
+  performUpdate,
+  stripDorothyActionTags,
+  WEB_MANAGE_REPLY,
+  type ActiveAppointmentSummary,
+  type ClientIdentity,
   type LiveAgendaSnapshot,
+  type OperationContext,
+  type OperationResult,
 } from './dorothy-actions';
+import { logError } from './log-safe';
+import { findCatalogService, normalizeText, type CatalogServiceItem } from './services-catalog';
 import { getSupabaseServerClient } from './supabase';
 
-// Primário direto no Google Gemini (timeout curto 5s); fallback instantâneo na Groq Cloud.
+// Primário: Google Gemini com ferramentas. Reserva: Groq Cloud sem ferramentas (tag [[ACTION]]).
 const PRIMARY_MODEL = 'gemini-3.8-flash';
 const GEMINI_MAX_STEPS = 3; // Limite estrito para evitar estouro de RPM (429) no plano gratuito
+const GEMINI_TIMEOUT_MS = 12_000;
+const GEMINI_MAX_OUTPUT_TOKENS = 2_000; // o raciocínio do modelo também conta neste limite
 
 const GROQ_EXCLUDED_REGEX = /allam-|orpheus|whisper|prompt-guard|safeguard/i;
-const GROQ_DEFAULT_FALLBACK_MODELS = [
-  'openai/gpt-oss-20b',
-  'openai/gpt-oss-120b',
-  'qwen/qwen3.8-27b',
-] as const;
-const GROQ_MODELS_CACHE_TTL_MS = 10 * 60 * 1000; // Cache de 10 minutos em memória
-const GEMINI_RATE_LIMIT_COOLDOWN_MS = 25 * 1000;
-
-const GEMINI_TIMEOUT_MS = 5_000; // 5 segundos máximo no Gemini
-const GROQ_CALL_TIMEOUT_MS = 6_000;
+const GROQ_DEFAULT_FALLBACK_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'];
+const GROQ_MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
+const GROQ_CALL_TIMEOUT_MS = 8_000;
 const DISCOVERY_TIMEOUT_MS = 2_000;
-const MAX_HISTORY_MESSAGES = 6;
+// Os modelos de raciocínio gastam tokens antes de escrever: com 350 a resposta chegava vazia.
+const GROQ_MAX_TOKENS = 1_200;
+
+/** Depois disto nenhum modelo novo é chamado, para a função terminar antes dos 60 s da Vercel. */
+const TURN_BUDGET_MS = 32_000;
+const MAX_HISTORY_MESSAGES = 12;
 const TEMPERATURE = 0.2;
-const GROQ_FALLBACK_TEMPERATURE = 0.3;
-const GROQ_FALLBACK_MAX_TOKENS = 350;
-const MAX_TOKENS = 550;
 const TIMEZONE = process.env.GOOGLE_CALENDAR_TIMEZONE || 'America/Sao_Paulo';
 const SERVICES_CACHE_TTL_MS = 5 * 60 * 1000;
 
-type CatalogService = CatalogServiceItem;
-
-type GroqChatMessage =
-  | { role: 'system' | 'user'; content: string }
-  | { role: 'assistant'; content: string | null };
-
-interface GroqChatCompletionResponse {
-  choices?: Array<{
-    message?: {
-      role?: string;
-      content?: string | null;
-    };
-    finish_reason?: string;
-  }>;
+interface ChatTurnMessage {
+  role: 'user' | 'assistant';
+  content: string;
 }
 
 interface DorothyModelCaches {
-  services?: { at: number; items: CatalogService[] } | null;
-  groqModels?: { at: number; models: string[] } | null;
-  geminiModels?: { at: number; models: string[] } | null;
-  primaryGeminiNotFoundUntil?: number;
-  geminiRateLimitedUntil?: number;
+  services?: { at: number; items: CatalogServiceItem[] };
+  groqModels?: { at: number; models: string[] };
+  geminiBlockedUntil?: number;
 }
 
-const globalForDorothy = globalThis as unknown as {
-  __dorothyModelCaches?: DorothyModelCaches;
-};
-
-const modelCaches: DorothyModelCaches =
-  globalForDorothy.__dorothyModelCaches ?? (globalForDorothy.__dorothyModelCaches = {});
+const globalForDorothy = globalThis as unknown as { __dorothyModelCaches?: DorothyModelCaches };
+const modelCaches = (globalForDorothy.__dorothyModelCaches ??= {});
 
 // ---------------------------------------------------------------------------
 // Utilitários
@@ -94,11 +74,6 @@ function cleanAssistantReply(raw: string): string {
     .trim();
 }
 
-/** Converte data + horário do fuso do estúdio (America/Sao_Paulo, -03:00) para Date (UTC). */
-function studioDateTimeToUtc(dateYmd: string, timeHm: string): Date {
-  return fromZonedTime(`${dateYmd}T${timeHm}:00`, TIMEZONE);
-}
-
 function formatPrice(price: number | null): string {
   if (price === null || price === undefined || Number.isNaN(Number(price))) return 'valor sob consulta';
   return Number(price).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -106,7 +81,7 @@ function formatPrice(price: number | null): string {
 
 async function loadServicesCatalog(
   supabase: ReturnType<typeof getSupabaseServerClient>
-): Promise<CatalogService[]> {
+): Promise<CatalogServiceItem[]> {
   if (modelCaches.services && Date.now() - modelCaches.services.at < SERVICES_CACHE_TTL_MS) {
     return modelCaches.services.items;
   }
@@ -117,7 +92,7 @@ async function loadServicesCatalog(
       .order('duracao_minutos', { ascending: true });
     if (error) throw error;
     if (data && data.length > 0) {
-      const items: CatalogService[] = data.map((s) => ({
+      const items: CatalogServiceItem[] = data.map((s) => ({
         nome: s.nome as string,
         slug: s.slug as string,
         duracaoMinutos: Number(s.duracao_minutos) || 60,
@@ -128,7 +103,7 @@ async function loadServicesCatalog(
       return items;
     }
   } catch (err) {
-    console.error('[DOROTHY TOOL ERROR]', 'loadServicesCatalog', err);
+    logError('[DOROTHY] Falha ao carregar catálogo:', err);
   }
   return OFFICIAL_SERVICES.map((s) => ({
     nome: s.title,
@@ -141,23 +116,15 @@ async function loadServicesCatalog(
 
 function rankGroqConversationalModel(id: string): number {
   const lower = id.toLowerCase();
-  if (lower === 'openai/gpt-oss-20b') return 0;
-  if (lower === 'openai/gpt-oss-120b') return 1;
-  if (lower === 'qwen/qwen3.8-27b') return 2;
-  if (lower.includes('gpt-oss-20b')) return 3;
-  if (lower.includes('gpt-oss-120b')) return 4;
-  if (lower.includes('qwen3.8')) return 5;
-  if (lower.includes('qwen')) return 6;
-  if (lower === 'llama-3.3-70b-versatile') return 7;
-  if (lower === 'llama-3.1-8b-instant') return 8;
-  if (lower.includes('llama')) return 9;
-  return 10;
+  if (lower.includes('gpt-oss')) return 0;
+  if (lower.includes('qwen')) return 1;
+  if (lower.includes('llama')) return 2;
+  return 3;
 }
 
 /**
- * Consulta GET https://api.groq.com/openai/v1/models com cache em memória de 10 minutos,
- * excluindo apenas allam-*, orpheus, whisper, prompt-guard e safeguard,
- * e priorizando openai/gpt-oss-120b, openai/gpt-oss-20b e qwen/qwen3.8-27b.
+ * Último recurso quando os modelos padrão saem do ar: lista os modelos de conversa ativos na conta
+ * (cache de 10 minutos), excluindo os de áudio e de moderação.
  */
 async function discoverActiveGroqModels(groqApiKey: string): Promise<string[]> {
   if (
@@ -178,8 +145,7 @@ async function discoverActiveGroqModels(groqApiKey: string): Promise<string[]> {
     });
 
     if (!res.ok) {
-      const bodyText = await res.text().catch(() => '');
-      console.error('[DOROTHY GROQ ERROR]', `GET /openai/v1/models HTTP ${res.status}: ${bodyText}`);
+      console.error('[DOROTHY GROQ ERROR]', `GET /openai/v1/models HTTP ${res.status}`);
       return [...GROQ_DEFAULT_FALLBACK_MODELS];
     }
 
@@ -201,836 +167,407 @@ async function discoverActiveGroqModels(groqApiKey: string): Promise<string[]> {
     );
 
     modelCaches.groqModels = { at: Date.now(), models: sorted };
-    console.log('[DOROTHY GROQ MODELS]', sorted);
     return sorted;
   } catch (error) {
-    console.error('[DOROTHY GROQ ERROR]', error);
+    logError('[DOROTHY GROQ ERROR]', error);
     return [...GROQ_DEFAULT_FALLBACK_MODELS];
   }
 }
 
-async function callGroqChatCompletions(params: {
-  apiKey: string;
-  model: string;
-  messages: GroqChatMessage[];
-  temperature?: number;
-  maxTokens?: number;
-  timeoutMs?: number;
-}): Promise<GroqChatCompletionResponse> {
-  const body = {
-    model: params.model,
-    messages: params.messages,
-    temperature: params.temperature ?? GROQ_FALLBACK_TEMPERATURE,
-    max_tokens: params.maxTokens ?? GROQ_FALLBACK_MAX_TOKENS,
-  };
+async function callGroq(apiKey: string, model: string, messages: Array<{ role: string; content: string }>): Promise<string> {
+  const reasoning = model.includes('gpt-oss')
+    ? { reasoning_effort: 'low', include_reasoning: false }
+    : model.includes('qwen')
+      ? { reasoning_effort: 'none' }
+      : {};
 
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.apiKey}`,
-    },
-    body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature: TEMPERATURE,
+      max_completion_tokens: GROQ_MAX_TOKENS,
+      ...reasoning,
+    }),
     cache: 'no-store',
-    signal: AbortSignal.timeout(params.timeoutMs ?? GROQ_CALL_TIMEOUT_MS),
+    signal: AbortSignal.timeout(GROQ_CALL_TIMEOUT_MS),
   });
 
-  const rawText = await res.text();
   if (!res.ok) {
-    let detail = rawText.slice(0, 600);
-    try {
-      const parsed = JSON.parse(rawText) as {
-        error?: { message?: string; code?: string; failed_generation?: string };
-      };
-      if (parsed?.error) {
-        const parts = [
-          parsed.error.code ? `code=${parsed.error.code}` : '',
-          parsed.error.message || '',
-          parsed.error.failed_generation ? `failed_generation=${parsed.error.failed_generation}` : '',
-        ].filter(Boolean);
-        if (parts.length > 0) detail = parts.join(' | ');
-      }
-    } catch {
-      // mantém rawText truncado
-    }
-    throw new Error(`Groq HTTP ${res.status} (${params.model}): ${detail}`);
+    // Só código e tipo do erro: `failed_generation` traria trechos da conversa para o log.
+    const json = (await res.json().catch(() => null)) as { error?: { code?: string; type?: string } } | null;
+    throw new Error(`Groq HTTP ${res.status} (${model}) ${json?.error?.code || json?.error?.type || ''}`.trim());
   }
 
-  return JSON.parse(rawText) as GroqChatCompletionResponse;
-}
-
-function isQuotaOrRateLimitError(error: unknown): boolean {
-  const err = error as { statusCode?: number; status?: number; message?: string; cause?: { message?: string } };
-  const status = err?.statusCode ?? err?.status;
-  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`;
-  return status === 429 || /429|quota|rate.?limit|RESOURCE_EXHAUSTED|exceeded your current quota/i.test(msg);
-}
-
-function isThinkingConfigError(error: unknown): boolean {
-  const err = error as { statusCode?: number; status?: number; message?: string; cause?: { message?: string } };
-  const status = err?.statusCode ?? err?.status;
-  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`;
-  return status === 400 && /thinking|thinkingBudget|thinkingConfig/i.test(msg);
-}
-
-/** Envolve a tool: loga erros reais e devolve JSON estruturado (nunca dispara mensagem genérica). */
-function safeExecute<A, R>(toolName: string, fn: (args: A) => Promise<R>) {
-  return async (args: A): Promise<R | { sucesso: false; motivo: string; mensagem: string }> => {
-    try {
-      return await fn(args);
-    } catch (error) {
-      const details = error instanceof Error ? error.message : String(error);
-      console.error('[DOROTHY TOOL ERROR]', toolName, error);
-      return {
-        sucesso: false,
-        motivo: 'ERRO_FERRAMENTA',
-        mensagem: `Não consegui completar ${toolName} agora (${details}). Peça para a cliente confirmar os dados ou tente novamente.`,
-      };
-    }
+  const json = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string | null }; finish_reason?: string }>;
   };
+  const text = cleanAssistantReply(json.choices?.[0]?.message?.content || '');
+  if (!text) throw new Error(`Resposta vazia (${model}, ${json.choices?.[0]?.finish_reason || 'sem motivo'})`);
+  return text;
+}
+
+/** Tempo sem chamar o Gemini após 429: curto para limite por minuto, longo para cota diária. */
+function geminiCooldownMs(error: unknown): number {
+  const err = error as { statusCode?: number; message?: string; responseBody?: string };
+  const text = `${err?.message || ''} ${err?.responseBody || ''}`;
+  if (err?.statusCode !== 429 && !/quota|rate.?limit|RESOURCE_EXHAUSTED/i.test(text)) return 0;
+  return /per ?day/i.test(text) ? 30 * 60 * 1000 : 30 * 1000;
 }
 
 // ---------------------------------------------------------------------------
-// Prompts da Dorothy (otimizados para baixo consumo de tokens / Groq TPM)
+// Prompt
 // ---------------------------------------------------------------------------
 
-function buildSystemPrompt(ctx: {
-  catalog: CatalogService[];
-  userPhone: string;
+interface PromptContext {
+  catalog: CatalogServiceItem[];
+  identity: ClientIdentity;
   knownName: string;
   isFirstContact: boolean;
   anchor: TemporalAnchor;
   liveAgenda: LiveAgendaSnapshot;
-  channel: 'whatsapp' | 'web';
-}): string {
+}
+
+function buildPrompt(ctx: PromptContext, mode: 'tools' | 'tags'): string {
+  const { identity, liveAgenda, anchor } = ctx;
   const catalogLines = ctx.catalog
     .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
     .join('\n');
-  const firstName = ctx.knownName ? ctx.knownName.split(' ')[0] : '';
-  const requestedSection = ctx.liveAgenda.requestedDateLine ? `\n${ctx.liveAgenda.requestedDateLine}` : '';
-  const webRule =
-    ctx.channel === 'web' && !ctx.userPhone
-      ? `\n- CANAL SITE (WEB): Ainda não temos o WhatsApp da cliente. Peça o Nome completo e o WhatsApp com DDD de forma acolhedora antes de consultar horários já marcados dela ou concluir um agendamento (para registrar e enviar lembretes).`
-      : '';
-  const phoneLabel = ctx.userPhone || 'NÃO INFORMADO (pedir WhatsApp com DDD)';
+  const firstName = ctx.knownName.split(' ')[0];
+  const saudacao =
+    ctx.isFirstContact || !ctx.knownName
+      ? 'Primeiro contato: apresente-se como Dorothy e peça o nome completo da cliente.'
+      : `Cliente identificada (${ctx.knownName}): chame-a pelo primeiro nome (${firstName}), sem repetir apresentações.`;
 
-  return `Você é Dorothy, concierge do MA Studio Beauty (Maria Aparecida da Silva — Manoel Viana/RS), manicure/pedicure/nail design.
-- ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato: apresente-se como Dorothy e peça o nome completo da cliente.' : `Cliente identificada (${ctx.knownName}): chame-a pelo primeiro nome (${firstName}), sem repetir apresentações.`}
-- Responda em 2 a 4 linhas, 1 pergunta por vez, listas numeradas (1., 2., 3.). Valores "sob consulta": confirmados no estúdio, sem taxa de reserva.${webRule}
-- AGENDA REAL: NUNCA ofereça horário fora da lista abaixo (nem revele motivos pessoais). Use os próximos 7 dias abaixo ou "DATA SOLICITADA"; para outras datas até +60 dias, chame "consultarDisponibilidade".
-- Se houver agendamento em ATIVOS e a cliente perguntar seu horário, informe-o imediatamente. Para alterar horário existente, use UPDATE/reagendar no id atual (nunca CREATE).
-- CONFIRMAÇÃO: Antes de gravar/alterar/cancelar, mostre resumo (Nome, Serviço, Dia/Data DD/MM/AAAA e Horário) e peça "Sim". Só após o "Sim", chame a ferramenta (ou anexe [[ACTION:...]] na última linha). Nunca envie campos opcionais com null.
+  const canal = identity.verified
+    ? `- Se houver agendamento em ATIVOS e a cliente perguntar, informe-o. Para alterar ou cancelar, use sempre o id de ATIVOS e nunca crie outro no lugar. Se houver mais de um, pergunte qual.
+- Nunca fale de agendamentos de outras pessoas.`
+    : `- CANAL SITE: o telefone digitado não é comprovado. Aqui você só tira dúvidas e cria agendamentos NOVOS; peça nome completo e WhatsApp com DDD antes de concluir.
+- Para consultar, remarcar ou cancelar, responda: "${WEB_MANAGE_REPLY}" Nunca diga se um telefone ou nome tem ou não cadastro ou horário.`;
 
-AGORA (${ctx.anchor.timezone}): ${ctx.anchor.nowFormatted}
-PRÓXIMOS 7 DIAS: ${ctx.anchor.tableText}
-LIVRES (7 DIAS):
-${ctx.liveAgenda.availabilityText}${requestedSection}
-ATIVOS (${phoneLabel}):
-${ctx.liveAgenda.activeBookingsText}
+  const acoes =
+    mode === 'tools'
+      ? '- Só após o "Sim", chame a ferramenta. Nunca diga que agendou, alterou ou cancelou sem a ferramenta ter sido executada. Para datas fora da lista, chame "consultarDisponibilidade".'
+      : `- Só após o "Sim", escreva na última linha a tag da ação (o sistema grava e responde por você). Sem a tag, NADA é gravado: nunca diga que agendou, alterou ou cancelou sem ela.
+  CREATE: [[ACTION:{"type":"CREATE","clientName":"Nome completo","phone":"${identity.phone || 'TELEFONE_COM_DDD'}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]${
+    identity.verified
+      ? `
+  UPDATE (só os campos que mudam): [[ACTION:{"type":"UPDATE","bookingId":"UUID","date":"YYYY-MM-DD","time":"HH:mm","service":"Serviço"}]]
+  CANCEL: [[ACTION:{"type":"CANCEL","bookingId":"UUID"}]]`
+      : ''
+  }
+- Para datas fora das listas abaixo, peça o dia no formato DD/MM para consultar.`;
+
+  return `Você é Dorothy, concierge do ${STUDIO_CONFIG.name} (${STUDIO_CONFIG.owner} — ${STUDIO_CONFIG.city}/RS), manicure/pedicure/nail design.
+- ${saudacao}
+- Responda em 2 a 4 linhas, 1 pergunta por vez, opções em listas numeradas (1., 2., 3.). Valores "sob consulta" são confirmados no estúdio, sem taxa de reserva. Nunca mencione detalhes técnicos.
+- AGENDA REAL: nunca ofereça horário fora das listas abaixo nem revele motivos pessoais. Se FECHADO ou LOTADO, ofereça os próximos livres. Agendamos até ${MAX_DAYS_AHEAD} dias à frente.
+${canal}
+- CONFIRMAÇÃO: antes de gravar, alterar ou cancelar, mostre o resumo (Nome, Serviço, Dia/Data DD/MM/AAAA e Horário) e peça "Sim".
+${acoes}
+
+AGORA (${anchor.timezone}): ${anchor.nowFormatted} (${anchor.todayIso})
+LIVRES (PRÓXIMOS 7 DIAS):
+${liveAgenda.availabilityText}${liveAgenda.requestedDateLine ? `\n${liveAgenda.requestedDateLine}` : ''}
+ATIVOS:
+${liveAgenda.activeBookingsText}
 CATÁLOGO:
 ${catalogLines}
-CLIENTE: ${phoneLabel} | ${ctx.knownName || 'NÃO IDENTIFICADO'}`;
-}
-
-/**
- * Prompt conversacional direto (fallback Groq sem tools):
- * recebe agenda de 7 dias + DATA SOLICITADA (até +60 dias) e emite [[ACTION:{...}]]
- * somente após confirmação explícita da cliente.
- */
-function buildNoToolsFallbackPrompt(ctx: {
-  catalog: CatalogService[];
-  userPhone: string;
-  knownName: string;
-  isFirstContact: boolean;
-  anchor: TemporalAnchor;
-  liveAgenda: LiveAgendaSnapshot;
-  channel: 'whatsapp' | 'web';
-}): string {
-  const catalogLines = ctx.catalog
-    .map((s, i) => `${i + 1}. ${s.nome} (${s.duracaoMinutos}m, ${formatPrice(s.precoBase)})`)
-    .join('\n');
-  const firstName = ctx.knownName ? ctx.knownName.split(' ')[0] : '';
-  const requestedSection = ctx.liveAgenda.requestedDateLine ? `\n${ctx.liveAgenda.requestedDateLine}` : '';
-  const webRule =
-    ctx.channel === 'web' && !ctx.userPhone
-      ? `\n- CANAL SITE (WEB): Sem WhatsApp informado ainda. Peça Nome completo e WhatsApp com DDD de forma acolhedora antes de consultar horários já marcados dela ou concluir agendamento.`
-      : '';
-  const phoneLabel = ctx.userPhone || 'NÃO INFORMADO';
-
-  return `Você é Dorothy, concierge do MA Studio Beauty (Maria Aparecida da Silva — Manoel Viana/RS).
-- ${ctx.isFirstContact || !ctx.knownName ? 'Primeiro contato: apresente-se como Dorothy e peça o nome completo.' : `Cliente (${ctx.knownName}): chame pelo primeiro nome (${firstName}), sem repetir apresentações.`}
-- 2 a 4 linhas, 1 pergunta por vez, listas numeradas (1., 2., 3.). Nunca mencione falha técnica.${webRule}
-- AGENDA REAL: JAMAIS invente horário fora de LIVRES (7 DIAS) ou DATA SOLICITADA. Se FECHADO/LOTADO, ofereça os próximos livres.
-- Se houver agendamento em ATIVOS e ela perguntar o horário, informe-o. Para alterar, use UPDATE no id existente (nunca CREATE).
-- CONFIRMAÇÃO: Primeiro peça "Sim" com resumo (Nome, Serviço, Dia/Data DD/MM/AAAA e Horário) sem tag. Só após o "Sim", confirme e anexe na última linha:
-  CREATE: [[ACTION:{"type":"CREATE","clientName":"Nome","phone":"${ctx.userPhone || 'TELEFONE_COM_DDD'}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
-  UPDATE: [[ACTION:{"type":"UPDATE","bookingId":"UUID","clientName":"Nome","phone":"${ctx.userPhone || 'TELEFONE_COM_DDD'}","service":"Serviço","date":"YYYY-MM-DD","time":"HH:mm"}]]
-  CANCEL: [[ACTION:{"type":"CANCEL","bookingId":"UUID"}]]
-
-AGORA (${ctx.anchor.timezone}): ${ctx.anchor.nowFormatted}
-PRÓXIMOS 7 DIAS: ${ctx.anchor.tableText}
-LIVRES (7 DIAS):
-${ctx.liveAgenda.availabilityText}${requestedSection}
-ATIVOS (${phoneLabel}):
-${ctx.liveAgenda.activeBookingsText}
-CATÁLOGO:
-${catalogLines}`;
+CLIENTE: ${identity.phone || 'telefone não informado'} | ${ctx.knownName || 'nome não informado'}`;
 }
 
 // ---------------------------------------------------------------------------
 // Agente
 // ---------------------------------------------------------------------------
 
+/** Junta o que foi realmente gravado no turno em uma resposta; null se nada foi gravado. */
+function replyFromResults(results: OperationResult[]): string | null {
+  const done = results.filter((r) => r.ok);
+  if (done.length === 0) return null;
+  const last = results[results.length - 1];
+  return [...new Set([...done.map((r) => r.reply), ...(last.ok ? [] : [last.reply])])].join('\n\n');
+}
+
+/** Resposta "1 - Confirmar Presença" ao lembrete: registrada sem depender da IA. */
+async function confirmPresence(
+  supabase: ReturnType<typeof getSupabaseServerClient>,
+  booking: ActiveAppointmentSummary
+): Promise<string> {
+  const { data } = await supabase.from('agendamentos').select('observacoes').eq('id', booking.id).maybeSingle();
+  const observacoes = (data?.observacoes as string | null) || '';
+  if (!/Presença confirmada/.test(observacoes)) {
+    const nota = `Presença confirmada pela cliente em ${getStudioDateParts(new Date(), TIMEZONE).brDate}`;
+    const { error } = await supabase
+      .from('agendamentos')
+      .update({ observacoes: [observacoes, nota].filter(Boolean).join(' | ') })
+      .eq('id', booking.id);
+    if (error) logError('[DOROTHY] Falha ao registrar presença:', error);
+  }
+  const nome = booking.clienteNome.split(' ')[0];
+  return `Presença confirmada${nome ? `, ${nome}` : ''}! ✨ Te esperamos ${booking.diaSemana}, ${booking.dataBr}, às ${booking.horario} para ${booking.servicoNome}.\n📍 ${STUDIO_CONFIG.address}`;
+}
+
 export async function processConciergeMessage(params: {
-  userPhone: string;
+  identity: ClientIdentity;
   userName?: string;
   userMessage: string;
-  conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
+  conversationHistory: ChatTurnMessage[];
   temporalAnchor?: TemporalAnchor;
-  channel?: 'whatsapp' | 'web';
+  allowBooking?: () => Promise<boolean>;
+  /** Início da requisição, quando já houve espera antes da IA (fila, transcrição de áudio). */
+  startedAt?: number;
 }): Promise<string> {
-  const { userPhone, userName, userMessage, conversationHistory } = params;
-  const channel = params.channel ?? 'whatsapp';
+  const startedAt = params.startedAt ?? Date.now();
+  const { identity, conversationHistory } = params;
   const anchor = params.temporalAnchor ?? buildTemporalAnchor();
-
   const geminiApiKey = (process.env.GOOGLE_GENERATIVE_AI_API_KEY || '').trim();
   const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
 
-  if (!geminiApiKey && !groqApiKey) {
-    console.error('[DOROTHY] Nenhuma chave de IA configurada (GOOGLE_GENERATIVE_AI_API_KEY / GROQ_API_KEY).');
-    return `Olá! Seja bem-vinda ao ${STUDIO_CONFIG.name}. Como posso ajudar você com seu agendamento hoje?`;
-  }
+  const lastAssistant = [...conversationHistory].reverse().find((m) => m.role === 'assistant')?.content;
+  const userMessage = expandMenuReply(params.userMessage, lastAssistant).slice(0, 2_000);
 
   const supabase = getSupabaseServerClient();
-
   const catalog = await loadServicesCatalog(supabase);
-  const recentTexts = [
-    userMessage,
-    ...conversationHistory
-      .slice(-4)
-      .reverse()
-      .map((m) => m.content),
-  ];
-  let detectedDuration = 60;
-  for (const txt of recentTexts) {
-    const matched = findCatalogService(catalog, txt);
-    if (matched) {
-      detectedDuration = matched.duracaoMinutos;
-      break;
-    }
-  }
+  const recentTexts = [userMessage, ...conversationHistory.slice(-4).reverse().map((m) => m.content)];
+  const detectedService = recentTexts.map((t) => findCatalogService(catalog, t)).find(Boolean);
 
   const liveAgenda = await loadLiveAgendaSnapshot(
     supabase,
     anchor,
-    userPhone,
+    identity,
     userMessage,
-    detectedDuration
+    detectedService?.duracaoMinutos ?? 60
   );
 
-  const cleanPushName =
-    userName && /[a-zA-ZÀ-ÿ]{2,}/.test(userName) ? userName.replace(/[^\p{L}\p{N}\s'-]/gu, '').trim() : '';
-  const knownName = liveAgenda.clienteNome || cleanPushName || '';
-  const isFirstContact = conversationHistory.length === 0;
+  if (identity.verified && normalizeText(userMessage) === 'confirmar presenca' && liveAgenda.activeBookings.length > 0) {
+    return confirmPresence(supabase, liveAgenda.activeBookings[0]);
+  }
 
-  const systemPrompt = buildSystemPrompt({
+  const informedName = (params.userName || '').replace(/[^\p{L}\s'-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  const promptContext: PromptContext = {
     catalog,
-    userPhone,
-    knownName,
-    isFirstContact,
+    identity,
+    knownName: liveAgenda.clienteNome || (informedName.length >= 2 ? informedName : ''),
+    isFirstContact: conversationHistory.length === 0,
     anchor,
     liveAgenda,
-    channel,
-  });
-
-  const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
+  };
+  const messages: ChatTurnMessage[] = [
     ...conversationHistory.slice(-MAX_HISTORY_MESSAGES),
     { role: 'user', content: userMessage },
   ];
 
-  let completedActionSummary: string | null = null;
-
-  const handlers = {
-    consultarDisponibilidade: safeExecute(
-      'consultarDisponibilidade',
-      async ({ data, nomeServico }: { data: string; nomeServico?: string }) => {
-        const dateYmd = normalizeDateInput(data);
-        if (!dateYmd) {
-          return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data inválida. Use YYYY-MM-DD.' };
-        }
-        if (!isWithinDaysAhead(dateYmd, anchor.todayIso, 60)) {
-          return {
-            sucesso: false,
-            motivo: 'DATA_FORA_DA_JANELA',
-            mensagem: 'Consultas de agenda estão disponíveis de hoje até 60 dias à frente.',
-          };
-        }
-        const service = findCatalogService(catalog, nomeServico);
-        const duration = service?.duracaoMinutos ?? 60;
-        const avail = await getAvailableSlots(dateYmd, duration);
-
-        if (!avail.success) {
-          return { sucesso: false, motivo: 'ERRO_AGENDA', mensagem: avail.message || 'Erro ao consultar agenda.' };
-        }
-
-        if (avail.blockedDay) {
-          const proximos = await findNextOpenDaysList(dateYmd, duration, 2);
-          return {
-            disponivel: false,
-            motivo: 'FIM_DE_SEMANA_BLOQUEADO',
-            dataFormatada: avail.data,
-            diaSemana: avail.diaSemana,
-            proximosDiasLivres: proximos.map((p) => ({
-              dataFormatada: p.data,
-              diaSemana: p.diaSemana,
-              horariosLivres: p.horarios,
-            })),
-          };
-        }
-
-        const horariosLivres = avail.slots.slice(0, 12).map((s) => s.formattedTime);
-        if (horariosLivres.length === 0) {
-          const proximos = await findNextOpenDaysList(dateYmd, duration, 2);
-          return {
-            disponivel: false,
-            motivo: 'SEM_HORARIOS_LIVRES',
-            dataFormatada: avail.data,
-            diaSemana: avail.diaSemana,
-            horarioFuncionamento: avail.horarioFuncionamento,
-            horariosLivres: [],
-            proximosDiasLivres: proximos.map((p) => ({
-              dataFormatada: p.data,
-              diaSemana: p.diaSemana,
-              horariosLivres: p.horarios,
-            })),
-          };
-        }
-
-        return {
-          disponivel: true,
-          data: avail.data,
-          dataFormatada: avail.data,
-          diaSemana: avail.diaSemana,
-          horarioFuncionamento: avail.horarioFuncionamento,
-          servico: service?.nome ?? null,
-          duracaoMinutos: duration,
-          horariosLivres,
-        };
-      }
-    ),
-
-    criarAgendamento: safeExecute(
-      'criarAgendamento',
-      async (args: {
-        nomeCliente: string;
-        telefoneContato: string;
-        nomeServico: string;
-        data: string;
-        horario: string;
-        observacoes?: string;
-      }) => {
-        const cleanName = (args.nomeCliente || '').trim();
-        const contactDigits = (args.telefoneContato || '').replace(/\D/g, '');
-        if (cleanName.length < 2 || contactDigits.length < 8) {
-          return { sucesso: false, motivo: 'DADOS_INCOMPLETOS', mensagem: 'Confirme o nome e o telefone da cliente.' };
-        }
-
-        const service = findCatalogService(catalog, args.nomeServico);
-        if (!service) {
-          return {
-            sucesso: false,
-            motivo: 'SERVICO_NAO_IDENTIFICADO',
-            mensagem: 'Escolha um dos serviços oficiais do catálogo.',
-            catalogo: catalog.map((s) => s.nome),
-          };
-        }
-
-        const dateYmd = normalizeDateInput(args.data || '');
-        const timeHm = normalizeTimeInput(args.horario || '');
-        if (!dateYmd || !timeHm) {
-          return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data ou horário inválidos.' };
-        }
-        if (!isWithinDaysAhead(dateYmd, anchor.todayIso, 60)) {
-          return {
-            sucesso: false,
-            motivo: 'DATA_FORA_DA_JANELA',
-            mensagem: 'Agendamentos estão disponíveis de hoje até 60 dias à frente.',
-          };
-        }
-
-        const startUtc = studioDateTimeToUtc(dateYmd, timeHm);
-        if (Number.isNaN(startUtc.getTime())) {
-          return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data ou horário inválidos.' };
-        }
-
-        const effectivePhone = userPhone || contactDigits;
-        const extraPhoneNote =
-          userPhone && !phonesMatch(contactDigits, userPhone)
-            ? `Telefone informado: ${args.telefoneContato.trim()}`
-            : undefined;
-        const notes = [args.observacoes?.trim(), extraPhoneNote].filter(Boolean).join(' | ') || undefined;
-
-        const res = await createAppointmentEvent({
-          clienteNome: cleanName,
-          clienteTelefone: effectivePhone,
-          servicoNome: service.nome,
-          dataHoraInicioIso: startUtc.toISOString(),
-          duracaoMinutos: service.duracaoMinutos,
-          observacoes: notes,
-        });
-
-        if (!res.success) {
-          return {
-            sucesso: false,
-            motivo: res.motivo || 'HORARIO_OCUPADO',
-            mensagem: res.error || 'Horário indisponível.',
-            sugestoes: res.sugestoes || null,
-          };
-        }
-
-        const parts = getStudioDateParts(startUtc, TIMEZONE);
-        completedActionSummary = `Prontinho, ${cleanName.split(' ')[0]}! ✨ Agendamento confirmado:\n${service.nome} — ${parts.weekday}, ${parts.brDate} às ${parts.timeHm}\n📍 ${STUDIO_CONFIG.address}`;
-
-        return {
-          sucesso: true,
-          agendamentoId: res.agendamentoId,
-          servico: service.nome,
-          data: parts.brDate,
-          diaSemana: parts.weekday,
-          horario: parts.timeHm,
-          endereco: STUDIO_CONFIG.address,
-        };
-      }
-    ),
-
-    consultarAgendamentosCliente: safeExecute(
-      'consultarAgendamentosCliente',
-      async ({ telefone, nome }: { telefone?: string; nome?: string }) => {
-        const items = await searchFutureAppointments(supabase, {
-          telefone,
-          nome,
-          fallbackPhone: userPhone,
-        });
-
-        if (items.length === 0) {
-          return {
-            sucesso: true,
-            encontrados: 0,
-            agendamentos: [],
-            mensagem: 'Nenhum agendamento futuro ativo encontrado para os dados informados.',
-          };
-        }
-
-        return {
-          sucesso: true,
-          encontrados: items.length,
-          agendamentos: items.map((a) => ({
-            agendamentoId: a.id,
-            clienteNome: a.clienteNome,
-            clienteTelefone: a.clienteTelefone,
-            servico: a.servicoNome,
-            data: a.dataBr,
-            diaSemana: a.diaSemana,
-            horario: a.horario,
-          })),
-        };
-      }
-    ),
-
-    editarDadosAgendamento: safeExecute(
-      'editarDadosAgendamento',
-      async (args: {
-        agendamentoId?: string;
-        novoNomeCliente?: string;
-        novoTelefone?: string;
-        novoServicoNome?: string;
-        confirmacaoExplicita: boolean;
-      }) => {
-        if (!args.confirmacaoExplicita) {
-          return {
-            sucesso: false,
-            motivo: 'CONFIRMACAO_NECESSARIA',
-            mensagem: 'Repita os novos dados (nome, telefone ou serviço) para a cliente e peça confirmação antes de salvar.',
-          };
-        }
-
-        let targetId = args.agendamentoId;
-        if (!targetId) {
-          const items = await searchFutureAppointments(supabase, { fallbackPhone: userPhone });
-          if (items.length === 0) {
-            return { sucesso: false, motivo: 'NAO_ENCONTRADO', mensagem: 'Nenhum agendamento ativo localizado.' };
-          }
-          if (items.length > 1) {
-            return {
-              sucesso: false,
-              motivo: 'MULTIPLOS_AGENDAMENTOS',
-              mensagem: 'Há mais de um agendamento futuro. Informe qual data/serviço deseja editar.',
-              agendamentos: items,
-            };
-          }
-          targetId = items[0].id;
-        }
-
-        const res = await updateAppointmentEvent({
-          agendamentoId: targetId,
-          novoNomeCliente: args.novoNomeCliente,
-          novoTelefone: args.novoTelefone,
-          novoServicoNome: args.novoServicoNome,
-        });
-
-        if (!res.success) {
-          return {
-            sucesso: false,
-            motivo: res.motivo || 'ERRO_ATUALIZACAO',
-            mensagem: res.error || 'Não foi possível atualizar os dados.',
-            sugestoes: res.sugestoes || null,
-          };
-        }
-
-        completedActionSummary = `Dados atualizados com sucesso, ${(res.clienteNome || '').split(' ')[0]}! ✨\nServiço: ${res.servicoNome} • Contato: ${res.clienteTelefone}`;
-
-        return {
-          sucesso: true,
-          clienteNome: res.clienteNome,
-          clienteTelefone: res.clienteTelefone,
-          servico: res.servicoNome,
-        };
-      }
-    ),
-
-    reagendarAgendamento: safeExecute(
-      'reagendarAgendamento',
-      async (args: {
-        agendamentoId?: string;
-        nomeTitular: string;
-        telefoneTitular: string;
-        novaData: string;
-        novoHorario: string;
-        confirmacaoExplicita: boolean;
-      }) => {
-        if (!args.confirmacaoExplicita) {
-          return { sucesso: false, motivo: 'CONFIRMACAO_NECESSARIA', mensagem: 'Peça confirmação da nova data/horário antes.' };
-        }
-        if (!phonesMatch(args.telefoneTitular || '', userPhone)) {
-          return { sucesso: false, motivo: 'VERIFICACAO_FALHOU', mensagem: 'Telefone divergente do titular.' };
-        }
-
-        const items = await searchFutureAppointments(supabase, {
-          telefone: args.telefoneTitular,
-          nome: args.nomeTitular,
-          fallbackPhone: userPhone,
-        });
-        const target = args.agendamentoId ? items.find((i) => i.id === args.agendamentoId) : items[0];
-
-        if (!target) {
-          return { sucesso: false, motivo: 'NAO_ENCONTRADO', mensagem: 'Nenhum agendamento futuro confirmado localizado.' };
-        }
-        if (!target.clienteNome || !namesMatch(args.nomeTitular || '', target.clienteNome)) {
-          return { sucesso: false, motivo: 'VERIFICACAO_FALHOU', mensagem: 'Nome divergente do cadastro do titular.' };
-        }
-
-        const dateYmd = normalizeDateInput(args.novaData || '');
-        const timeHm = normalizeTimeInput(args.novoHorario || '');
-        if (!dateYmd || !timeHm) {
-          return { sucesso: false, motivo: 'DATA_INVALIDA', mensagem: 'Data ou horário inválidos.' };
-        }
-
-        const startUtc = studioDateTimeToUtc(dateYmd, timeHm);
-        const res = await rescheduleAppointmentEvent({
-          agendamentoId: target.id,
-          novaDataHoraInicioIso: startUtc.toISOString(),
-        });
-
-        if (!res.success) {
-          return {
-            sucesso: false,
-            motivo: res.motivo || 'HORARIO_OCUPADO',
-            mensagem: res.error || 'Novo horário indisponível.',
-            sugestoes: res.sugestoes || null,
-          };
-        }
-
-        const parts = getStudioDateParts(startUtc, TIMEZONE);
-        completedActionSummary = `Prontinho, ${target.clienteNome.split(' ')[0]}! ✨ Horário reagendado:\n${target.servicoNome} — ${parts.weekday}, ${parts.brDate} às ${parts.timeHm}\n📍 ${STUDIO_CONFIG.address}`;
-
-        return {
-          sucesso: true,
-          servico: target.servicoNome,
-          data: parts.brDate,
-          diaSemana: parts.weekday,
-          horario: parts.timeHm,
-        };
-      }
-    ),
-
-    cancelarAgendamento: safeExecute(
-      'cancelarAgendamento',
-      async (args: {
-        agendamentoId?: string;
-        nomeTitular: string;
-        telefoneTitular: string;
-        confirmacaoExplicita: boolean;
-        motivo?: string;
-      }) => {
-        if (!args.confirmacaoExplicita) {
-          return {
-            sucesso: false,
-            motivo: 'CONFIRMACAO_NECESSARIA',
-            mensagem: 'Repita Serviço, Data e Hora e peça confirmação ("Sim/Confirmo") antes de cancelar.',
-          };
-        }
-        if (!phonesMatch(args.telefoneTitular || '', userPhone)) {
-          return { sucesso: false, motivo: 'VERIFICACAO_FALHOU', mensagem: 'Telefone divergente do titular.' };
-        }
-
-        const items = await searchFutureAppointments(supabase, {
-          telefone: args.telefoneTitular,
-          nome: args.nomeTitular,
-          fallbackPhone: userPhone,
-        });
-        const target = args.agendamentoId ? items.find((i) => i.id === args.agendamentoId) : items[0];
-
-        if (!target) {
-          return { sucesso: false, motivo: 'NAO_ENCONTRADO', mensagem: 'Nenhum agendamento futuro confirmado localizado.' };
-        }
-        if (!target.clienteNome || !namesMatch(args.nomeTitular || '', target.clienteNome)) {
-          return { sucesso: false, motivo: 'VERIFICACAO_FALHOU', mensagem: 'Nome divergente do cadastro do titular.' };
-        }
-
-        const res = await cancelAppointmentEvent({ agendamentoId: target.id, motivo: args.motivo });
-        if (!res.success) {
-          return { sucesso: false, motivo: 'ERRO_CANCELAMENTO', mensagem: res.error || 'Falha ao cancelar.' };
-        }
-
-        completedActionSummary = `Pronto, ${target.clienteNome.split(' ')[0]}. Seu horário de ${target.servicoNome} (${target.dataBr} às ${target.horario}) foi cancelado. Quando quiser remarcar, é só chamar! 🌸`;
-        return {
-          sucesso: true,
-          servico: target.servicoNome,
-          data: target.dataBr,
-          horario: target.horario,
-        };
-      }
-    ),
+  const operations: OperationContext = {
+    supabase,
+    identity,
+    catalog,
+    todayIso: anchor.todayIso,
+    allowBooking: params.allowBooking,
   };
 
-  const tools = {
-    consultarDisponibilidade: tool({
-      description:
-        'Consulta horários livres reais (Google Calendar + Supabase + fim de semana) para uma data YYYY-MM-DD conforme a tabela de referência.',
-      parameters: z.object({
-        data: z.string().describe('Data desejada no formato YYYY-MM-DD'),
-        nomeServico: z.string().optional().describe('Nome do serviço desejado'),
-      }),
-      execute: handlers.consultarDisponibilidade,
-    }),
-
-    criarAgendamento: tool({
-      description:
-        'Confirma o agendamento após coletar Nome, Telefone, Serviço e Data/Hora. Revalida conflitos em tempo real antes de gravar.',
-      parameters: z.object({
-        nomeCliente: z.string().describe('Nome completo da cliente'),
-        telefoneContato: z.string().describe('Telefone de contato confirmado'),
-        nomeServico: z.string().describe('Nome de um dos serviços do catálogo'),
-        data: z.string().describe('Data YYYY-MM-DD'),
-        horario: z.string().describe('Horário HH:mm'),
-        observacoes: z.string().optional().describe('Observações da cliente'),
-      }),
-      execute: handlers.criarAgendamento,
-    }),
-
-    consultarAgendamentosCliente: tool({
-      description: 'Busca agendamentos futuros ativos pelo telefone e/ou nome da cliente.',
-      parameters: z.object({
-        telefone: z.string().optional().describe('Telefone da cliente'),
-        nome: z.string().optional().describe('Nome da cliente'),
-      }),
-      execute: handlers.consultarAgendamentosCliente,
-    }),
-
-    editarDadosAgendamento: tool({
-      description:
-        'Corrige Nome, Telefone ou Serviço de um agendamento existente somente após repetir os novos dados e a cliente confirmar.',
-      parameters: z.object({
-        agendamentoId: z.string().optional().describe('ID do agendamento retornado por consultarAgendamentosCliente'),
-        novoNomeCliente: z.string().optional().describe('Novo nome da cliente'),
-        novoTelefone: z.string().optional().describe('Novo telefone de contato'),
-        novoServicoNome: z.string().optional().describe('Novo serviço do catálogo'),
-        confirmacaoExplicita: z.boolean().describe('True somente após a cliente confirmar os novos dados'),
-      }),
-      execute: handlers.editarDadosAgendamento,
-    }),
-
-    reagendarAgendamento: tool({
-      description:
-        'Altera data/horário de um agendamento existente após verificar disponibilidade real e obter confirmação da cliente.',
-      parameters: z.object({
-        agendamentoId: z.string().optional().describe('ID do agendamento'),
-        nomeTitular: z.string().describe('Nome confirmado pela cliente'),
-        telefoneTitular: z.string().describe('Telefone confirmado pela cliente'),
-        novaData: z.string().describe('Nova data YYYY-MM-DD'),
-        novoHorario: z.string().describe('Novo horário HH:mm'),
-        confirmacaoExplicita: z.boolean().describe('True após a cliente confirmar a nova data e horário'),
-      }),
-      execute: handlers.reagendarAgendamento,
-    }),
-
-    cancelarAgendamento: tool({
-      description:
-        'Cancela um agendamento após validar Nome + Telefone, repetir Serviço, Data e Hora e receber confirmação explícita.',
-      parameters: z.object({
-        agendamentoId: z.string().optional().describe('ID do agendamento'),
-        nomeTitular: z.string().describe('Nome confirmado pela cliente'),
-        telefoneTitular: z.string().describe('Telefone confirmado pela cliente'),
-        confirmacaoExplicita: z.boolean().describe('True após a cliente confirmar o cancelamento'),
-        motivo: z.string().optional().describe('Motivo do cancelamento'),
-      }),
-      execute: handlers.cancelarAgendamento,
-    }),
-  };
-
-  const runWithGemini = async (modelId: string): Promise<string> => {
-    const googleProvider = createGoogleGenerativeAI({ apiKey: geminiApiKey });
-    const invoke = async (disableThinking: boolean) => {
-      const result = await generateText({
-        model: googleProvider(modelId),
-        system: systemPrompt,
-        messages,
-        tools,
-        maxSteps: GEMINI_MAX_STEPS, // Limitado a 3 para preservar RPM do plano gratuito
-        maxRetries: 0,
-        temperature: TEMPERATURE,
-        maxTokens: MAX_TOKENS,
-        abortSignal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-        ...(disableThinking
-          ? { providerOptions: { google: { thinkingConfig: { thinkingBudget: 0, includeThoughts: false } } } }
-          : {}),
-      });
-      const text = cleanAssistantReply(result.text);
-      if (!text) {
-        if (completedActionSummary) return completedActionSummary;
-        throw new Error(`Resposta vazia do modelo ${modelId}.`);
-      }
-      return text;
-    };
-
-    try {
-      return await invoke(true);
-    } catch (err) {
-      if (isThinkingConfigError(err)) {
-        console.warn(`[DOROTHY] ${modelId} não aceitou thinkingBudget: 0; repetindo sem thinkingConfig.`);
-        return await invoke(false);
-      }
-      throw err;
+  // Toda gravação feita por ferramenta passa por aqui. O tempo limite da IA não interrompe uma
+  // gravação em andamento: antes de responder, o turno espera o resultado real.
+  const results: OperationResult[] = [];
+  const writes = new Map<string, Promise<OperationResult>>();
+  const runWrite = (name: string, args: unknown, operation: () => Promise<OperationResult>) => {
+    const key = `${name}:${JSON.stringify(args)}`;
+    let pending = writes.get(key);
+    if (!pending) {
+      pending = operation()
+        .catch((error: unknown): OperationResult => {
+          logError(`[DOROTHY] Falha em ${name}:`, error);
+          return {
+            ok: false,
+            motivo: 'ERRO_INTERNO',
+            reply: 'Não consegui gravar na agenda agora, então nada foi mudado. Pode tentar de novo em alguns minutinhos?',
+          };
+        })
+        .then((result) => {
+          results.push(result);
+          return result;
+        });
+      writes.set(key, pending);
     }
+    return pending.then((r) => ({ sucesso: r.ok, motivo: r.motivo, mensagem: r.reply }));
   };
 
-  const finalizeReply = async (rawText: string): Promise<string> => {
-    const executed = await executeDorothyActionIfPresent({
-      rawReply: rawText,
-      userPhone,
-      knownName,
-      catalog,
-      supabase,
-      alreadyExecutedByNativeTool: Boolean(completedActionSummary),
-    });
-    if (executed.executedAction) {
-      console.info('[DOROTHY ACTION EXECUTED]', executed.executedAction);
+  const CONFIRMATION_NEEDED = {
+    sucesso: false,
+    motivo: 'CONFIRMACAO_NECESSARIA',
+    mensagem: 'Mostre o resumo (serviço, data e hora) e peça o "Sim" da cliente antes.',
+  };
+
+  const consultarDisponibilidade = tool({
+    description: 'Consulta horários livres reais para uma data.',
+    inputSchema: z.object({
+      data: z.string().describe('Data desejada no formato YYYY-MM-DD'),
+      nomeServico: z.string().optional().describe('Nome do serviço desejado'),
+    }),
+    execute: async ({ data, nomeServico }) => {
+      const dateYmd = normalizeDateInput(data);
+      if (!dateYmd || !isWithinDaysAhead(dateYmd, anchor.todayIso)) {
+        return { sucesso: false, mensagem: `Data inválida ou fora da janela de hoje até ${MAX_DAYS_AHEAD} dias à frente.` };
+      }
+      const duration = findCatalogService(catalog, nomeServico)?.duracaoMinutos ?? 60;
+      const avail = await getAvailableSlots(dateYmd, duration);
+      if (!avail.success) return { sucesso: false, mensagem: 'A agenda não respondeu agora. Não ofereça horários.' };
+
+      const horariosLivres = avail.slots.map((s) => s.formattedTime);
+      return {
+        sucesso: true,
+        data: avail.data,
+        diaSemana: avail.diaSemana,
+        situacao: avail.blockedDay ? 'FECHADO' : horariosLivres.length === 0 ? 'LOTADO' : 'LIVRE',
+        horariosLivres,
+        proximosDiasLivres:
+          horariosLivres.length === 0 ? await findNextOpenDaysList(dateYmd, duration, 2).catch(() => []) : [],
+      };
+    },
+  });
+
+  const criarAgendamento = tool({
+    description: 'Grava um agendamento NOVO depois que a cliente confirmou o resumo.',
+    inputSchema: z.object({
+      nomeCliente: z.string().describe('Nome completo da cliente'),
+      telefoneContato: z.string().optional().describe('WhatsApp com DDD informado pela cliente'),
+      nomeServico: z.string().describe('Nome de um dos serviços do catálogo'),
+      data: z.string().describe('Data YYYY-MM-DD'),
+      horario: z.string().describe('Horário HH:mm'),
+      observacoes: z.string().optional().describe('Observações da cliente'),
+      confirmacaoExplicita: z.boolean().describe('True somente após a cliente confirmar o resumo'),
+    }),
+    execute: async (args) =>
+      args.confirmacaoExplicita
+        ? runWrite('criar', args, () =>
+            performCreate(operations, {
+              clientName: args.nomeCliente,
+              phone: args.telefoneContato,
+              service: args.nomeServico,
+              date: args.data,
+              time: args.horario,
+              notes: args.observacoes,
+            })
+          )
+        : CONFIRMATION_NEEDED,
+  });
+
+  const alterarAgendamento = tool({
+    description: 'Muda data, horário, serviço ou nome de um agendamento da cliente depois da confirmação.',
+    inputSchema: z.object({
+      agendamentoId: z.string().describe('id do agendamento em ATIVOS'),
+      novaData: z.string().optional().describe('Nova data YYYY-MM-DD'),
+      novoHorario: z.string().optional().describe('Novo horário HH:mm'),
+      novoServicoNome: z.string().optional().describe('Novo serviço do catálogo'),
+      novoNomeCliente: z.string().optional().describe('Nome corrigido'),
+      confirmacaoExplicita: z.boolean().describe('True somente após a cliente confirmar a mudança'),
+    }),
+    execute: async (args) =>
+      args.confirmacaoExplicita
+        ? runWrite('alterar', args, () =>
+            performUpdate(operations, {
+              bookingId: args.agendamentoId,
+              clientName: args.novoNomeCliente,
+              service: args.novoServicoNome,
+              date: args.novaData,
+              time: args.novoHorario,
+            })
+          )
+        : CONFIRMATION_NEEDED,
+  });
+
+  const cancelarAgendamento = tool({
+    description: 'Cancela um agendamento da cliente depois da confirmação.',
+    inputSchema: z.object({
+      agendamentoId: z.string().describe('id do agendamento em ATIVOS'),
+      confirmacaoExplicita: z.boolean().describe('True somente após a cliente confirmar o cancelamento'),
+      motivo: z.string().optional().describe('Motivo do cancelamento'),
+    }),
+    execute: async (args) =>
+      args.confirmacaoExplicita
+        ? runWrite('cancelar', args, () =>
+            performCancel(operations, { bookingId: args.agendamentoId, reason: args.motivo })
+          )
+        : CONFIRMATION_NEEDED,
+  });
+
+  let sawFalseClaim = false;
+  /** Executa a tag, se houver, e recusa textos que afirmam uma gravação que não aconteceu. */
+  const finalizeText = async (raw: string): Promise<string> => {
+    const operation = await executeDorothyActionIfPresent(operations, raw);
+    if (operation) return operation.reply;
+    const text = stripDorothyActionTags(raw);
+    if (!text) throw new Error('Resposta sem texto.');
+    if (claimsUnexecutedAction(text, liveAgenda.activeBookings)) {
+      sawFalseClaim = true;
+      throw new Error('A IA afirmou uma gravação que não aconteceu; resposta descartada.');
     }
-    return executed.finalReply;
-  };
-
-  const runGroqWithoutTools = async (modelId: string): Promise<string> => {
-    const fallbackPrompt = buildNoToolsFallbackPrompt({
-      catalog,
-      userPhone,
-      knownName,
-      isFirstContact,
-      anchor,
-      liveAgenda,
-      channel,
-    });
-    const groqMessages: GroqChatMessage[] = [
-      { role: 'system', content: fallbackPrompt },
-      ...messages.map((m) => ({ role: m.role, content: m.content })),
-    ];
-
-    const completion = await callGroqChatCompletions({
-      apiKey: groqApiKey,
-      model: modelId,
-      messages: groqMessages,
-      temperature: GROQ_FALLBACK_TEMPERATURE,
-      maxTokens: GROQ_FALLBACK_MAX_TOKENS,
-      timeoutMs: GROQ_CALL_TIMEOUT_MS,
-    });
-
-    const text = cleanAssistantReply(completion.choices?.[0]?.message?.content || '');
-    if (!text) throw new Error(`Texto vazio no fallback conversacional sem tools (${modelId}).`);
     return text;
   };
 
-  // -------------------------------------------------------------------------
-  // 1. Google Gemini (5s max, sem retentativas lentas -> fallback instantâneo Groq)
-  // -------------------------------------------------------------------------
-  const now = Date.now();
-  const geminiInRateLimitCooldown = Boolean(
-    modelCaches.geminiRateLimitedUntil && modelCaches.geminiRateLimitedUntil > now
-  );
-
-  if (geminiApiKey && !geminiInRateLimitCooldown) {
+  // 1. Google Gemini com ferramentas
+  if (geminiApiKey && (modelCaches.geminiBlockedUntil ?? 0) <= Date.now()) {
     try {
-      return await finalizeReply(await runWithGemini(PRIMARY_MODEL));
-    } catch (primaryErr) {
-      console.error(`[DOROTHY] Erro/timeout 5s no Gemini ${PRIMARY_MODEL}, acionando Groq:`, primaryErr);
-      if (completedActionSummary) return completedActionSummary;
+      const result = await generateText({
+        model: createGoogle({ apiKey: geminiApiKey })(PRIMARY_MODEL),
+        instructions: buildPrompt(promptContext, 'tools'),
+        messages,
+        // No site só existem consulta e criação: não há ferramenta que leia ou altere cadastros.
+        tools: identity.verified
+          ? { consultarDisponibilidade, criarAgendamento, alterarAgendamento, cancelarAgendamento }
+          : { consultarDisponibilidade, criarAgendamento },
+        stopWhen: isStepCount(GEMINI_MAX_STEPS),
+        maxRetries: 0,
+        temperature: TEMPERATURE,
+        maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
+        abortSignal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+        // `low` é o menor nível que o gemini-3.8-flash aceita; `minimal` devolve erro 400.
+        providerOptions: { google: { thinkingConfig: { thinkingLevel: 'low' } } },
+      });
+      return replyFromResults(results) ?? (await finalizeText(cleanAssistantReply(result.text)));
+    } catch (error) {
+      logError(`[DOROTHY] ${PRIMARY_MODEL} não respondeu, acionando Groq:`, error);
+      await Promise.allSettled(writes.values());
+      const gravado = replyFromResults(results);
+      if (gravado) return gravado;
+      if (results.length > 0) return results[results.length - 1].reply;
 
-      if (isQuotaOrRateLimitError(primaryErr)) {
-        modelCaches.geminiRateLimitedUntil = Date.now() + GEMINI_RATE_LIMIT_COOLDOWN_MS;
-      }
+      const cooldown = geminiCooldownMs(error);
+      if (cooldown) modelCaches.geminiBlockedUntil = Date.now() + cooldown;
     }
   }
 
-  // -------------------------------------------------------------------------
-  // 2. Fallback Ultra-Rápido na Groq Cloud (sem tools, max_tokens 350):
-  //    Prioridade: openai/gpt-oss-20b -> openai/gpt-oss-120b -> qwen/qwen3.8-27b
-  // -------------------------------------------------------------------------
+  // 2. Reserva na Groq, sem ferramentas
   if (groqApiKey) {
-    const groqCandidates = [...GROQ_DEFAULT_FALLBACK_MODELS];
-    for (const groqModel of groqCandidates) {
-      try {
-        console.info(`[DOROTHY] Fallback rápido Groq: ${groqModel}`);
-        return await finalizeReply(await runGroqWithoutTools(groqModel));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.error('[DOROTHY GROQ ERROR]', `[${groqModel}] ${message}`, error);
+    const groqMessages = [{ role: 'system', content: buildPrompt(promptContext, 'tags') }, ...messages];
+    const tried = new Set<string>();
+    const tryModels = async (models: string[]): Promise<string | null> => {
+      for (const model of models) {
+        if (tried.has(model) || Date.now() - startedAt > TURN_BUDGET_MS) continue;
+        tried.add(model);
+        try {
+          return await finalizeText(await callGroq(groqApiKey, model, groqMessages));
+        } catch (error) {
+          logError(`[DOROTHY GROQ ERROR] [${model}]`, error);
+        }
       }
-    }
-
-    // Se os 3 principais falharem, tenta demais modelos conversacionais descobertos
-    const discoveredGroq = await discoverActiveGroqModels(groqApiKey);
-    const extraGroq = discoveredGroq.filter(
-      (id) => !GROQ_EXCLUDED_REGEX.test(id) && !groqCandidates.includes(id as (typeof GROQ_DEFAULT_FALLBACK_MODELS)[number])
-    );
-    for (const groqModel of extraGroq) {
-      try {
-        console.info(`[DOROTHY] Fallback Groq adicional: ${groqModel}`);
-        return await finalizeReply(await runGroqWithoutTools(groqModel));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.error('[DOROTHY GROQ ERROR]', `[${groqModel}] ${message}`, error);
-      }
-    }
+      return null;
+    };
+    const reply =
+      (await tryModels(GROQ_DEFAULT_FALLBACK_MODELS)) ?? (await tryModels(await discoverActiveGroqModels(groqApiKey)));
+    if (reply) return reply;
   }
 
-  // Último recurso se Gemini e Groq falharem: nunca repete a mesma mensagem de contingência seguida
-  const firstName = knownName ? knownName.split(' ')[0] : '';
-  const lastAssistantMsg =
-    [...conversationHistory].reverse().find((m) => m.role === 'assistant')?.content || '';
-
-  const primaryContingency = `Oi${firstName ? `, ${firstName}` : ''}! Estou por aqui no ${STUDIO_CONFIG.name}. Qual dia e horário ficam melhores para você fazer seu procedimento? ✨`;
-  const secondaryContingency = `Certo${firstName ? `, ${firstName}` : ''}! A Maria Aparecida já recebeu sua mensagem e vai concluir o seu horário com você por aqui em instantes. 🌸`;
-
-  if (lastAssistantMsg.trim() === primaryContingency.trim() || /qual dia e horário ficam melhores/i.test(lastAssistantMsg)) {
-    return secondaryContingency;
+  // 3. Nenhuma IA respondeu: mensagem honesta, sem prometer o que não foi feito
+  if (sawFalseClaim) {
+    return 'Ainda não gravei nada na agenda. Para eu registrar certinho, me confirma em uma mensagem: nome completo, procedimento, dia e horário? 💕';
   }
-  return primaryContingency;
+  return buildContingencyReply(identity);
+}
+
+export function buildContingencyReply(identity: ClientIdentity): string {
+  return identity.verified
+    ? 'Estou com uma instabilidade e não consegui consultar a agenda agora. 🙏 Sua mensagem ficou aqui na conversa e a Maria Aparecida pode responder por este mesmo número. Se preferir, me chame de novo em alguns minutinhos.'
+    : `Estou com uma instabilidade e não consegui consultar a agenda agora. 🙏 Pode tentar de novo em alguns minutinhos ou falar pelo WhatsApp: https://wa.me/${STUDIO_CONFIG.whatsappNumber}`;
 }

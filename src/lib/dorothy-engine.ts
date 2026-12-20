@@ -1,124 +1,50 @@
-import { buildTemporalAnchor } from './date-anchor';
 import { processConciergeMessage } from './concierge-agent';
-import { getPhoneSearchVariants } from './dorothy-actions';
-import { getSupabaseServerClient } from './supabase';
-
-export { processConciergeMessage };
+import { getPhoneSearchVariants } from './whatsapp-phone';
 
 export interface DorothyChatMessage {
   role: 'user' | 'assistant';
   content: string;
 }
 
-export interface DetectedWebClient {
-  name: string | null;
-  phone: string | null;
-}
-
 /**
  * Extrai telefone brasileiro (com ou sem DDI 55, DDD + 8/9 dígitos) de texto livre do chat,
- * ignorando datas (ex.: 14/12/2026, 30/12) e retornando dígitos normalizados (ex.: 5555991316463).
+ * ignorando datas (ex.: 14/12/2026, 30/12).
  */
 export function extractPhoneFromText(text: string): string | null {
-  if (!text) return null;
-  // Remove datas comuns antes de procurar sequências numéricas
   const withoutDates = text.replace(/\b\d{1,4}[/-]\d{1,2}(?:[/-]\d{2,4})?\b/g, ' ');
-  const candidates = withoutDates.match(/(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?(?:9?\s*\d{4}[-\s.]?\d{4})\b/g);
-  if (!candidates) return null;
-
-  for (const raw of candidates) {
-    const digits = raw.replace(/\D/g, '');
-    if (digits.length === 10 || digits.length === 11) {
-      return `55${digits}`;
-    }
-    if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55')) {
-      return digits;
-    }
+  const matches = withoutDates.match(/(?<!\d)(?:\+?55\s*)?\(?\d{2}\)?\s*9?\s*\d{4}[-\s.]?\d{4}(?!\d)/g) || [];
+  for (const raw of matches) {
+    const { candidates, canonical } = getPhoneSearchVariants(raw);
+    if (candidates.length > 0) return canonical;
   }
   return null;
 }
 
 /**
- * Executa um turno da Dorothy no canal Web (/api/chat), reutilizando 100%
- * do motor unificado (âncora temporal, agenda unificada, ações reais CREATE/UPDATE/CANCEL e IA).
+ * Turno da Dorothy no chat do site. O telefone é apenas o que a visitante digitou, sem prova de que
+ * é dela: serve para contato em um agendamento novo e nunca para ler ou alterar cadastros.
  */
 export async function runDorothyWebTurn(params: {
   messages: DorothyChatMessage[];
-  clientPhone?: string | null;
-  clientName?: string | null;
-}): Promise<{ reply: string; detectedClient: DetectedWebClient }> {
-  const cleanMessages = params.messages
-    .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
-    .map((m) => ({ role: m.role, content: m.content.trim() }));
+  clientPhone: string | null;
+  allowBooking: () => Promise<boolean>;
+}): Promise<{ reply: string; clientPhone: string | null }> {
+  const lastUserIdx = params.messages.map((m) => m.role).lastIndexOf('user');
+  if (lastUserIdx === -1) throw new Error('Nenhuma mensagem da cliente.');
+  const history = params.messages.slice(0, lastUserIdx);
+  const userMessage = params.messages[lastUserIdx].content;
 
-  const lastUserIdx = [...cleanMessages].reverse().findIndex((m) => m.role === 'user');
-  if (lastUserIdx === -1) {
-    throw new Error('Envie uma mensagem para conversar com a Dorothy.');
-  }
+  // O número digitado por último vale mais do que o guardado no navegador.
+  const userTexts = [...history.filter((m) => m.role === 'user').map((m) => m.content), userMessage].reverse();
+  const typed = userTexts.map(extractPhoneFromText).find(Boolean);
+  const stored = getPhoneSearchVariants(params.clientPhone || '');
+  const phone = typed || (stored.candidates.length > 0 ? stored.canonical : '');
 
-  const actualLastUserIdx = cleanMessages.length - 1 - lastUserIdx;
-  const userMessage = cleanMessages[actualLastUserIdx].content;
-  const conversationHistory = cleanMessages.slice(0, actualLastUserIdx);
-
-  let effectivePhone = (params.clientPhone || '').replace(/\D/g, '');
-  if (effectivePhone.length === 10 || effectivePhone.length === 11) {
-    effectivePhone = `55${effectivePhone}`;
-  }
-
-  if (effectivePhone.length < 8) {
-    const userTextsToScan = [
-      userMessage,
-      ...conversationHistory
-        .filter((m) => m.role === 'user')
-        .reverse()
-        .map((m) => m.content),
-    ];
-    for (const txt of userTextsToScan) {
-      const found = extractPhoneFromText(txt);
-      if (found) {
-        effectivePhone = found;
-        break;
-      }
-    }
-  }
-
-  const temporalAnchor = buildTemporalAnchor();
   const reply = await processConciergeMessage({
-    userPhone: effectivePhone,
-    userName: params.clientName?.trim() || undefined,
+    identity: { phone, verified: false },
     userMessage,
-    conversationHistory,
-    temporalAnchor,
-    channel: 'web',
+    conversationHistory: history,
+    allowBooking: params.allowBooking,
   });
-
-  let detectedName: string | null = params.clientName?.trim() || null;
-  if (effectivePhone.length >= 8) {
-    const variants = getPhoneSearchVariants(effectivePhone);
-    if (variants.orFilter) {
-      const supabase = getSupabaseServerClient();
-      const { data: clienteRow } = await supabase
-        .from('clientes')
-        .select('nome, telefone')
-        .or(variants.orFilter)
-        .order('created_at', { ascending: true })
-        .limit(1)
-        .maybeSingle();
-
-      if (clienteRow?.nome?.trim()) {
-        detectedName = clienteRow.nome.trim();
-      }
-      if (clienteRow?.telefone?.trim()) {
-        effectivePhone = clienteRow.telefone.replace(/\D/g, '') || effectivePhone;
-      }
-    }
-  }
-
-  return {
-    reply,
-    detectedClient: {
-      name: detectedName,
-      phone: effectivePhone.length >= 8 ? effectivePhone : null,
-    },
-  };
+  return { reply, clientPhone: phone || null };
 }
