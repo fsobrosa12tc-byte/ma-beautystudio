@@ -30,7 +30,8 @@ import { getSupabaseServerClient } from './supabase';
 // Primário: Google Gemini com ferramentas. Reserva: Groq Cloud sem ferramentas (tag [[ACTION]]).
 const PRIMARY_MODEL = 'gemini-3.8-flash';
 const GEMINI_MAX_STEPS = 3; // Limite estrito para evitar estouro de RPM (429) no plano gratuito
-const GEMINI_TIMEOUT_MS = 12_000;
+const GEMINI_TIMEOUT_MS = 8_000; // atendimentos bem-sucedidos levam cerca de 5 s
+const GEMINI_OVERLOAD_PAUSE_MS = 2 * 60 * 1000;
 const GEMINI_MAX_OUTPUT_TOKENS = 2_000; // o raciocínio do modelo também conta neste limite
 
 const GROQ_EXCLUDED_REGEX = /allam-|orpheus|whisper|prompt-guard|safeguard/i;
@@ -65,6 +66,12 @@ const modelCaches = (globalForDorothy.__dorothyModelCaches ??= {});
 // ---------------------------------------------------------------------------
 // Utilitários
 // ---------------------------------------------------------------------------
+
+/** O WhatsApp usa *negrito* com um asterisco só; o chat do site mostra texto puro. */
+function formatBold(text: string, identity: ClientIdentity): string {
+  const whatsapp = text.replace(/\*\*([^*\n]+)\*\*/g, '*$1*');
+  return identity.verified ? whatsapp : whatsapp.replace(/\*([^*\n]+)\*/g, '$1');
+}
 
 function cleanAssistantReply(raw: string): string {
   return raw
@@ -211,7 +218,11 @@ async function callGroq(apiKey: string, model: string, messages: Array<{ role: s
 
 /** Tempo sem chamar o Gemini após 429: curto para limite por minuto, longo para cota diária. */
 function geminiCooldownMs(error: unknown): number {
-  const err = error as { statusCode?: number; message?: string; responseBody?: string };
+  const err = error as { name?: string; statusCode?: number; message?: string; responseBody?: string };
+  // Sobrecarregado ou lento: as próximas mensagens vão direto para a Groq, sem repetir a espera.
+  if (err?.name === 'TimeoutError' || err?.name === 'AbortError' || (err?.statusCode ?? 0) >= 500) {
+    return GEMINI_OVERLOAD_PAUSE_MS;
+  }
   const text = `${err?.message || ''} ${err?.responseBody || ''}`;
   if (err?.statusCode !== 429 && !/quota|rate.?limit|RESOURCE_EXHAUSTED/i.test(text)) return 0;
   return /per ?day/i.test(text) ? 30 * 60 * 1000 : 30 * 1000;
@@ -497,7 +508,7 @@ export async function processConciergeMessage(params: {
   const finalizeText = async (raw: string): Promise<string> => {
     const operation = await executeDorothyActionIfPresent(operations, raw);
     if (operation) return operation.reply;
-    const text = stripDorothyActionTags(raw);
+    const text = formatBold(stripDorothyActionTags(raw), identity);
     if (!text) throw new Error('Resposta sem texto.');
     if (claimsUnexecutedAction(text, liveAgenda.activeBookings)) {
       sawFalseClaim = true;

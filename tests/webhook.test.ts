@@ -112,6 +112,21 @@ describe('webhook do WhatsApp', () => {
     expect(world.sent).toHaveLength(2);
   });
 
+  it('com o Gemini lento, a próxima mensagem vai direto para a Groq, e o negrito sai no formato do WhatsApp', async () => {
+    world.gemini = async () => {
+      throw new DOMException('demorou', 'TimeoutError');
+    };
+    world.groqReplies = ['Temos **25/12/2026** livre.', 'Qual serviço?'];
+    await receive('Vai trabalhar dia 25/12?');
+    await receive('?');
+    expect(world.aiCalls).toHaveLength(1);
+    expect(world.sent.map((s) => s.text)).toEqual(['Temos *25/12/2026* livre.', 'Qual serviço?']);
+    vi.setSystemTime(Date.now() + 3 * 60_000);
+    world.gemini = async () => 'Voltei!';
+    await receive('oi');
+    expect(world.aiCalls).toHaveLength(2);
+  });
+
   it('sem nenhuma IA, a cliente recebe um aviso honesto', async () => {
     const res = await receive('quero marcar');
     expect(res.status).toBe(200);
